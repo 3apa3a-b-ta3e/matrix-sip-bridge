@@ -1,0 +1,3 @@
+# Local builds (go build) leave the binary here
+/sip-bridge
+/matrix-sip-bridge

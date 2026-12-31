@@ -1,0 +1,110 @@
+# Development
+
+How the code is laid out, how to build, test and release it, what has been field-tested, and what's
+next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was tested) and
+[REGISTRATION.md](REGISTRATION.md) (registration mode, the bot, TLS, encryption).
+
+## What works (field-tested against FreePBX 14 / Asterisk 14, Element Web and Element X iOS)
+
+- **Calls out:** a DM with `@sip_<number>` (`@sip_star43` dials `*43`), a voice call there; the
+  phone is an Element Call member. Encrypted DMs are moved to an unencrypted phone room.
+- **Calls in:** Element rings (full-screen on a locked iPhone in a DM), decline, missed-call
+  notices; answering joins the call to LiveKit.
+- **Two PBX modes:**
+  - `ari` (FreePBX/Asterisk only): Stasis holds calls in; LiveKit dials through a PBX trunk.
+  - `register` (any PBX): the bridge registers users' SIP accounts like a softphone behind NAT,
+    joins calls in itself (B2BUA, SDP join, G.722 preferred) and places calls out from the
+    account (digest answered by the bridge). The PBX needs no trunk for livekit-sip.
+- **The bot** (`sender_localpart`, e.g. `@sipbot`): `login` (server, username, password; the
+  password message redacted), `status`, `logout`, `relogin`, `cancel`. HA1 stored AES-GCM
+  encrypted (`SIPBRIDGE_CREDENTIALS_KEY`); `logins_allowed` / `servers_allowed`; notices when a
+  registration fails and recovers. Verified live: login over UDP, then calls both ways.
+- **0.6.0, field-tested:** `bot_encryption` (the bot in end-to-end encrypted DMs: own device via
+  MSC4190, transactions via MSC2409/MSC3202, SQLite store, self-signed), and SIP over TLS
+  (`transport: tls`, `;transport=tls` in the bot) to a PBX reached publicly by name with a Let's
+  Encrypt certificate, calls both ways.
+- **0.7.0, field-tested:** SRTP (SDES) between the PBX and livekit-sip, over TLS only
+  (REGISTRATION.md, "SRTP"); calls out and in, `srtp: true` in the log. Needs livekit-sip's trunk
+  to the bridge with `media_encryption: SIP_MEDIA_ENCRYPT_ALLOW`, and on Asterisk
+  `media_encryption=sdes` + `media_encryption_optimistic=yes` on the extension.
+- **0.7.1:** a phone room the user has left is forgotten (the ghost leaves too), and a call in then
+  rings in a new room with an invitation; before, it rang in the old room and reached nobody.
+- **0.7.2:** a call out hung up from Element right as it was answered reaches the PBX: livekit-sip's
+  BYE can be read before its ACK (sipgo reads each request in its own goroutine), and the bridge
+  took that for an answer livekit-sip refused, so the PBX kept the call. Also the flaky
+  TestSIPCallOut ("the PBX got no BYE").
+- **0.8.0:** calls out: early media (a 183 with SDP answers livekit-sip's leg, so ringback and
+  announcements are heard; a failure after it hangs up, a hang-up cancels the PBX), and a retry as
+  RTP/SAVP after a 488 to the optional SRTP offer (REGISTRATION.md, "Calls out").
+- **0.9.0:** DTMF: digits typed in the phone room during a call go to the PBX as SIP INFO
+  (REGISTRATION.md, "DTMF").
+  Also two crashes found under stress: a REGISTER whose transaction ended without a response (sipgo
+  returns neither), and a panic inside sipgo's CANCEL (nil response, v1.7.4, the latest); the SIP
+  handlers now recover, so such a fault loses one call, not the bridge.
+- **0.10.0** (not field-tested yet): the bot's `call-to <number>`, and LiveKit's room name as
+  lk-jwt-service 0.10 derives it (`m.call#room`). With 0.9.0 of the bridge and 0.10 of
+  lk-jwt-service every call failed: "update room failed: not found". **Needs lk-jwt-service 0.10+.**
+
+## Code map
+
+| File | What |
+|---|---|
+| `main.go` | wiring: config, appservice, LiveKit, the PBX mode, the bot, event handlers |
+| `config.go` | the YAML config and its checks; env secrets |
+| `calls.go`, `inbound.go` | the call logic (Bridge): calls out, calls in, ringing, decline, hang-ups |
+| `matrix.go`, `matrixrtc.go` | Matrix side (asMatrix, botMX with encryption), MatrixRTC membership |
+| `livekit.go` | LiveKit: dial (with the X-Matrix-* headers), presence, removal |
+| `ari.go` | ARI mode: Asterisk's REST + websocket |
+| `sippbx.go` | registration mode: listener, accounts, REGISTER/keepalive, calls in, the pickup leg |
+| `sipout.go` | registration mode: calls out (B2BUA towards the PBX) |
+| `sdpjoin.go` | the SDP join for calls in, SRTP keys (both directions) |
+| `dtmf.go` | DTMF: digits typed in a phone room during a call, sent as SIP INFO |
+| `sipcred.go`, `siplogin.go`, `siptls.go` | digest (password or HA1), logins at runtime, TLS config |
+| `bot.go`, `logins.go`, `allow.go` | the bot's dialogue, the encrypted login store, allowlists |
+| `botcrypto.go` | the bot's end-to-end encryption |
+| `state.go`, `number.go` | phone rooms (rooms.json), number ↔ ghost |
+
+Tests run everything against fakes: fake Matrix and LiveKit for the call logic, and real SIP on
+loopback (a fake PBX with digest auth, a fake livekit-sip; UDP, TCP, TLS with a test CA) for
+registration mode.
+
+## Build, test, release
+
+- **Always `-tags goolm`** (mautrix's pure-Go olm; the image is built without cgo):
+  `GOFLAGS=-tags=goolm go test -race ./...`. The Dockerfile and CI set it.
+- CI (`ci.yml`): gofmt, vet, `go test -race`. `image.yml` builds on every PR and pushes
+  `ghcr.io/<owner>/matrix-sip-bridge:<VERSION>` from `main` once per version.
+- **Release:** bump `ARG VERSION` in the Dockerfile, merge, wait for the image workflow on `main`.
+- Merge only when the PR's own checks pass (if a timing test fails, look before
+  re-running).
+
+## Lessons from the field (also in REGISTRATION.md)
+
+- Asterisk identifies by source IP before username: a trunk whose `identify` matches the bridge's
+  address swallows its REGISTERs (404). Registration mode needs no such trunk.
+- Rooms v12: the creator must not appear in the power levels' `users` (createRoom 400).
+- The homeserver may restart with the bridge: the bot's registration and crypto setup retry
+  every 30 s.
+- livekit-sip's first request after a LiveKit restart can fail ("no response from servers"):
+  the dial is retried.
+- An empty `users` is valid when bot logins are on (0.5.3).
+
+## Lessons from the field: TLS to Asterisk 14
+
+- FreePBX's TLS method "default" is TLS 1.0 only on Asterisk 14; the bridge (Go) needs TLS 1.2:
+  method `sslv23` negotiates it.
+- Asterisk sends the chain its `cert_file` holds: key + certificate alone leaves out the
+  intermediate, which Go doesn't fetch, so the certificate check fails.
+
+## Next (rough order)
+
+1. **Re-INVITEs** (hold, session timers, codec changes): not handled. Over a long call a PBX with
+   session timers refreshes with a re-INVITE (or UPDATE); the bridge must answer it (keeping the
+   SDP, keys included) or the PBX may drop the call. Test with a call longer than the PBX's
+   session-expires (Asterisk: 1800 s by default if timers are on), and hold/resume from a desk phone.
+2. **Field-test 0.8.0's early media** with a carrier announcement (an unreachable mobile number).
+3. **Field-test DTMF** (0.9.0) with a menu (voicemail `*97`, an IVR).
+4. **Re-INVITE to livekit-sip** when the PBX's 200 has other media than its 183 (logged today).
+5. **PBXs that challenge INVITEs** to the registered contact: answer with the account's credentials.
+6. **Several logins**: more than one user, and one user on two PBXs (today: one login per user).
+7. ARI mode and registration mode side by side (not needed so far).

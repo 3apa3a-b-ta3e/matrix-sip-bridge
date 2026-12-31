@@ -1,0 +1,800 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/emiago/sipgo"
+	"github.com/emiago/sipgo/sip"
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+)
+
+// sipPBX is registration mode's side of the PBX (docs/REGISTRATION.md): the bridge registers each
+// user's SIP account and is a signalling-only B2BUA for calls in. It implements PBX for the call
+// logic in inbound.go, like the ARI client does:
+//
+//   - an INVITE from the PBX to an account's contact is a call in (StasisStart [in, <extension>]);
+//     Ring answers 180, Continue 480 (the PBX then does what it does for an unanswered phone)
+//   - an INVITE from livekit-sip (sip.trunk_from) to <pickup_prefix><n> is LiveKit's pickup leg
+//     (StasisStart [pickup, <n>])
+//   - Bridge answers both legs at once, each with the other's media address (joinSDP), so the audio
+//     flows between the PBX and livekit-sip directly
+//   - CANCEL or BYE from either side: StasisEnd for that leg; Hangup sends BYE (or a final error
+//     response to a leg not answered yet)
+type sipPBX struct {
+	cfg     *Config
+	log     zerolog.Logger
+	ua      *sipgo.UserAgent
+	srv     *sipgo.Server
+	cli     *sipgo.Client // TCP, and requests within calls: rport, connections reused
+	udpCli  *sipgo.Client // REGISTER and keepalives over UDP: from the listening socket (set by Run)
+	dua     *sipgo.DialogUA
+	dcTCP   *sipgo.DialogClientCache // calls out over TCP accounts (and in-call requests)
+	dcUDP   *sipgo.DialogClientCache // calls out over UDP accounts: from the listening socket (set by Run)
+	emit    func(ARIEvent)
+	advHost string
+	advPort int
+	trunk   map[string]bool // livekit-sip's addresses
+	every   time.Duration   // keepalive interval
+
+	mu       sync.Mutex
+	legs     map[string]*sipLeg     // by channel ID (the dialog's ID)
+	outs     map[string]*outCall    // calls out, by both legs' dialog IDs
+	accounts map[string]*sipAccount // by contact user: what the PBX calls back
+	resolve  func(ctx context.Context, host string) ([]string, error)
+	runCtx   context.Context // set by Run once the listeners are up; accounts run under it
+	allowed  []string        // servers_allowed: checked again whenever a login's server is looked up
+	wg       sync.WaitGroup  // the accounts' loops
+
+	// onStatus hears when an account's registration starts or stops working (the bot tells the
+	// user); called without p.mu held
+	onStatus func(user string, ok bool, why string)
+}
+
+type sipLeg struct {
+	id       string
+	d        *sipgo.DialogServerSession
+	offer    []byte
+	secure   bool          // the PBX's call in came over TLS: its SDP (and SRTP keys) was encrypted
+	answered bool          // a 2xx is being or was sent
+	final    chan struct{} // closed once a final response went out
+	once     sync.Once
+}
+
+func (l *sipLeg) finish() { l.once.Do(func() { close(l.final) }) }
+
+type sipAccount struct {
+	user      string // the Matrix user
+	contact   string // the user part of our Contact: how the PBX's calls find this account
+	username  string // the account at the server
+	transport string // udp, tcp, tls
+	host      string
+	port      int
+	fromLogin bool // made through the bot (else from the config)
+
+	cancel context.CancelFunc // stops its loops: it unregisters
+	done   chan struct{}      // closed when its registration loop has ended
+	first  chan error         // its first registration's result (a login waits for it)
+
+	mu       sync.Mutex
+	cred     SIPCred
+	realm    string          // what the server's last challenge asked for
+	algo     string          //
+	ips      map[string]bool // the server's addresses: calls in are accepted from these only
+	dest     string          // the address requests go to: a login's checked address, not its name
+	ok       bool
+	lastErr  string
+	until    time.Time
+	resolved time.Time
+}
+
+func (a *sipAccount) name() string { return a.username + "@" + a.host }
+
+// splitServer parses "host", "host:port" or "[v6]:port" (port default 5060, 5061 for TLS).
+func splitServer(server, transport string) (string, int, error) {
+	host, port := server, 5060
+	if transport == "tls" {
+		port = 5061
+	}
+	if h, ps, err := net.SplitHostPort(server); err == nil {
+		n, err := strconv.Atoi(ps)
+		if err != nil || n < 1 || n > 65535 {
+			return "", 0, fmt.Errorf("bad port in %q", server)
+		}
+		host, port = h, n
+	}
+	if host == "" || strings.ContainsAny(host, " /@;") {
+		return "", 0, fmt.Errorf("not a host name or address: %q", server)
+	}
+	return host, port, nil
+}
+
+// RegStatus is one account's registration, for logs and the bot's status command.
+type RegStatus struct {
+	User, Account string
+	Registered    bool
+	Until         time.Time
+	Error         string
+}
+
+func newSIPPBX(cfg *Config, log zerolog.Logger) (*sipPBX, error) {
+	advHost, advPortS, _ := net.SplitHostPort(cfg.SIP.Advertise)
+	advPort, _ := strconv.Atoi(advPortS)
+	// Like a softphone behind NAT: requests leave from the listening socket (UDP) or over a
+	// connection that is reused (TCP), with rport, so the PBX can send calls back the way the
+	// REGISTER came, whatever NAT is in between; keepalives hold that path open
+	tlsConf, err := sipTLSConfig(cfg.SIP.TLSCA, cfg.SIP.TLSInsecure)
+	if err != nil {
+		return nil, err
+	}
+	ua, err := sipgo.NewUA(sipgo.WithUserAgent("matrix-sip-bridge"), sipgo.WithUserAgentHostname(advHost),
+		sipgo.WithUserAgenTLSConfig(tlsConf),
+		sipgo.WithUserAgentTransportLayerOptions(sip.WithTransportLayerConnectionReuse(true)))
+	if err != nil {
+		return nil, err
+	}
+	srv, err := sipgo.NewServer(ua)
+	if err != nil {
+		return nil, err
+	}
+	cli, err := sipgo.NewClient(ua, sipgo.WithClientHostname(advHost), sipgo.WithClientPort(advPort), sipgo.WithClientNAT())
+	if err != nil {
+		return nil, err
+	}
+	p := &sipPBX{cfg: cfg, log: log, ua: ua, srv: srv, cli: cli, advHost: advHost, advPort: advPort,
+		trunk: map[string]bool{}, every: keepaliveEvery, onStatus: func(string, bool, string) {}, allowed: cfg.ServersAllowed, legs: map[string]*sipLeg{}, outs: map[string]*outCall{}, accounts: map[string]*sipAccount{},
+		resolve: net.DefaultResolver.LookupHost}
+	p.dua = &sipgo.DialogUA{Client: cli, ContactHDR: sip.ContactHeader{
+		Address: sip.Uri{Scheme: "sip", User: "matrix-sip-bridge", Host: advHost, Port: advPort}}}
+	p.dcTCP = sipgo.NewDialogClientCache(cli, p.dua.ContactHDR)
+	for _, a := range cfg.SIP.TrunkFrom {
+		p.trunk[a] = true
+	}
+	for user, u := range cfg.Users {
+		if u.Register == nil {
+			continue
+		}
+		host, port, err := splitServer(u.Register.Server, u.Register.Transport)
+		if err != nil {
+			return nil, fmt.Errorf("users.%s.register.server: %w", user, err)
+		}
+		p.accounts[u.Register.Username] = &sipAccount{user: user, contact: u.Register.Username,
+			username: u.Register.Username, transport: u.Register.Transport, host: host, port: port,
+			cred: SIPCred{Username: u.Register.Username, Password: u.Register.password}}
+	}
+	srv.OnInvite(p.guard("INVITE", p.onInvite))
+	srv.OnAck(p.guard("ACK", p.onAck))
+	srv.OnBye(p.guard("BYE", p.onBye))
+	ok := func(req *sip.Request, tx sip.ServerTransaction) {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
+	}
+	srv.OnOptions(ok)
+	// PBXs send NOTIFY to registered contacts (message waiting, unsolicited): acknowledged, unused
+	srv.OnNotify(ok)
+	return p, nil
+}
+
+// Run listens (UDP and TCP on sip.listen) and keeps the accounts registered until ctx ends; then
+// it unregisters them.
+func (p *sipPBX) Run(ctx context.Context) {
+	// The listeners outlive ctx until the accounts have unregistered (their replies arrive there)
+	lctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	fail := func(err error) {
+		p.log.Error().Err(err).Str("listen", p.cfg.SIP.Listen).Msg("SIP listener failed: not registering")
+		<-ctx.Done()
+	}
+	// UDP: opened here, so the REGISTERs can leave from this very socket. Its own address names it
+	// in sipgo's pool ("0.0.0.0" may be "[::]" on a dual-stack host)
+	uaddr, err := net.ResolveUDPAddr("udp", p.cfg.SIP.Listen)
+	if err != nil {
+		fail(err)
+		return
+	}
+	udp, err := net.ListenUDP("udp", uaddr)
+	if err != nil {
+		fail(err)
+		return
+	}
+	go func() { <-lctx.Done(); _ = udp.Close() }()
+	laddr := udp.LocalAddr().String()
+	if p.udpCli, err = sipgo.NewClient(p.ua, sipgo.WithClientHostname(p.advHost), sipgo.WithClientPort(p.advPort),
+		sipgo.WithClientNAT(), sipgo.WithClientConnectionAddr(laddr)); err != nil {
+		fail(err)
+		return
+	}
+	p.dcUDP = sipgo.NewDialogClientCache(p.udpCli, p.dua.ContactHDR)
+	go func() { _ = p.srv.ServeUDP(udp) }()
+	tcpReady, tcpFailed := make(chan struct{}, 1), make(chan error, 1)
+	tctx := context.WithValue(lctx, sipgo.ListenReadyCtxKey, sipgo.ListenReadyFuncCtxValue(func(string, string) { tcpReady <- struct{}{} }))
+	go func() {
+		if err := p.srv.ListenAndServe(tctx, "tcp", p.cfg.SIP.Listen); err != nil && lctx.Err() == nil {
+			tcpFailed <- err
+		}
+	}()
+	select {
+	case <-tcpReady:
+	case err := <-tcpFailed:
+		fail(err)
+		return
+	case <-time.After(10 * time.Second):
+		fail(fmt.Errorf("TCP listener not ready after 10 s"))
+		return
+	}
+	// Registering before the UDP socket is in the transport's pool would make sipgo bind a second
+	// socket to the same port
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if c, _ := p.ua.TransportLayer().GetConnection("udp", laddr); c != nil {
+			break
+		}
+	}
+	p.mu.Lock()
+	p.runCtx = ctx
+	for _, a := range p.accounts {
+		p.startLocked(a)
+	}
+	p.mu.Unlock()
+	<-ctx.Done()
+	p.wg.Wait() // the accounts have unregistered
+}
+
+// startLocked runs an account's registration and keepalive (p.mu held, Run's context set).
+func (p *sipPBX) startLocked(a *sipAccount) {
+	actx, cancel := context.WithCancel(p.runCtx)
+	a.cancel, a.done = cancel, make(chan struct{})
+	p.wg.Add(2)
+	go func() { defer p.wg.Done(); defer close(a.done); p.registerLoop(actx, a) }()
+	go func() { defer p.wg.Done(); p.keepalive(actx, a) }()
+}
+
+// addAccount adds an account and starts registering it (at once if Run is up, else when it is).
+func (p *sipPBX) addAccount(a *sipAccount) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.accounts[a.contact] != nil {
+		return fmt.Errorf("an account with contact %s exists already", a.contact)
+	}
+	p.accounts[a.contact] = a
+	if p.runCtx != nil {
+		p.startLocked(a)
+	}
+	return nil
+}
+
+// removeAccount stops an account; it returns once the account has unregistered.
+func (p *sipPBX) removeAccount(a *sipAccount) {
+	p.mu.Lock()
+	if p.accounts[a.contact] == a {
+		delete(p.accounts, a.contact)
+	}
+	p.mu.Unlock()
+	if a.cancel != nil {
+		a.cancel()
+		<-a.done
+	}
+}
+
+// accountsOf lists a Matrix user's accounts.
+func (p *sipPBX) accountsOf(user string) []*sipAccount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []*sipAccount
+	for _, a := range p.accounts {
+		if a.user == user {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// Status lists the accounts' registrations.
+func (p *sipPBX) Status() []RegStatus {
+	p.mu.Lock()
+	accounts := make([]*sipAccount, 0, len(p.accounts))
+	for _, a := range p.accounts {
+		accounts = append(accounts, a)
+	}
+	p.mu.Unlock()
+	var out []RegStatus
+	for _, a := range accounts {
+		out = append(out, a.status())
+	}
+	return out
+}
+
+func (a *sipAccount) status() RegStatus {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return RegStatus{User: a.user, Account: a.name(), Registered: a.ok && time.Now().Before(a.until),
+		Until: a.until, Error: a.lastErr}
+}
+
+func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
+	log := p.log.With().Str("account", a.name()).Str("user", a.user).Logger()
+	callID := sip.CallIDHeader(uuid.NewString())
+	tag := sip.GenerateTagN(16)
+	cseq := uint32(1)
+	backoff := 5 * time.Second
+	wasOK := false
+	for {
+		got, err := p.register(ctx, a, callID, tag, &cseq, p.cfg.SIP.Expires)
+		a.mu.Lock()
+		a.ok = err == nil
+		if err != nil {
+			a.lastErr = err.Error()
+		} else {
+			a.lastErr, a.until = "", time.Now().Add(got)
+		}
+		first := a.first
+		a.first = nil
+		a.mu.Unlock()
+		if first != nil {
+			first <- err
+		}
+		// A login's first answer goes to the login itself (the bot reports it), not to onStatus
+		if first == nil && ctx.Err() == nil && (err == nil) != wasOK {
+			why := ""
+			if err != nil {
+				why = err.Error()
+			}
+			p.onStatus(a.user, err == nil, why)
+		}
+		wait := backoff
+		switch {
+		case ctx.Err() != nil:
+			uctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = p.register(uctx, a, callID, tag, &cseq, 0)
+			cancel()
+			log.Info().Msg("unregistered")
+			return
+		case err != nil:
+			log.Warn().Err(err).Dur("retry_in", backoff).Msg("registration failed")
+			wasOK = false
+			backoff = min(backoff*2, 5*time.Minute)
+		default:
+			if !wasOK {
+				log.Info().Dur("expires", got).Msg("registered")
+			}
+			wasOK, backoff = true, 5*time.Second
+			wait = got * 4 / 5
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+}
+
+// clientFor: UDP accounts talk from the listening socket (what a NAT in between maps and the PBX
+// sends calls back to); TCP accounts over a reused connection (a TCP client can't bind the
+// listener's port).
+func (p *sipPBX) clientFor(a *sipAccount) *sipgo.Client {
+	if a.transport == "udp" && p.udpCli != nil {
+		return p.udpCli
+	}
+	return p.cli
+}
+
+// keepaliveEvery is shorter than common NAT and conntrack timeouts for UDP (30 s and more).
+var keepaliveEvery = 25 * time.Second
+
+// keepalive sends OPTIONS to the account's server while it's registered, from the same socket
+// as the REGISTER: the answer doesn't matter, the traffic keeps the NAT mapping (and the TCP
+// connection) that calls in come back through.
+func (p *sipPBX) keepalive(ctx context.Context, a *sipAccount) {
+	t := time.NewTicker(p.every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		a.mu.Lock()
+		ok := a.ok
+		a.mu.Unlock()
+		if !ok {
+			continue
+		}
+		req := sip.NewRequest(sip.OPTIONS, sip.Uri{Scheme: "sip", Host: a.host, Port: a.port})
+		req.SetTransport(strings.ToUpper(a.transport))
+		req.SetDestination(a.destination())
+		kctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if _, err := p.clientFor(a).Do(kctx, req); err != nil && ctx.Err() == nil {
+			p.log.Debug().Err(err).Str("account", a.name()).Msg("keepalive unanswered")
+		}
+		cancel()
+	}
+}
+
+// register sends one REGISTER (expires 0: unregister), answering a digest challenge, and returns
+// the lifetime the server granted.
+func (p *sipPBX) register(ctx context.Context, a *sipAccount, callID sip.CallIDHeader, tag string, cseq *uint32, expires int) (time.Duration, error) {
+	if err := p.refreshServerIPs(ctx, a); err != nil {
+		return 0, err
+	}
+	aor := sip.Uri{Scheme: "sip", User: a.username, Host: a.host}
+	req := sip.NewRequest(sip.REGISTER, sip.Uri{Scheme: "sip", Host: a.host, Port: a.port})
+	from := &sip.FromHeader{Address: aor, Params: sip.NewParams()}
+	from.Params.Add("tag", tag)
+	contact := &sip.ContactHeader{Address: sip.Uri{Scheme: "sip", User: a.contact, Host: p.advHost, Port: p.advPort}}
+	if a.transport != "udp" {
+		contact.Address.UriParams = sip.NewParams()
+		contact.Address.UriParams.Add("transport", a.transport)
+	}
+	cid := callID
+	for _, h := range []sip.Header{from, &sip.ToHeader{Address: aor}, &cid,
+		&sip.CSeqHeader{SeqNo: *cseq, MethodName: sip.REGISTER}, contact, sip.NewHeader("Expires", strconv.Itoa(expires))} {
+		req.AppendHeader(h)
+	}
+	req.SetTransport(strings.ToUpper(a.transport))
+	req.SetDestination(a.destination())
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cli := p.clientFor(a)
+	res, err := cli.Do(rctx, req)
+	if err == nil && res == nil { // sipgo: the transaction ended without a response (shutdown)
+		err = errNoResponse
+	}
+	if err == nil && (res.StatusCode == 401 || res.StatusCode == 407) {
+		// The bridge answers the challenge itself: a login keeps HA1, not the password, and
+		// sipgo's helpers want the password
+		chalName, authName := authHeaders(res.StatusCode)
+		chal := res.GetHeader(chalName)
+		if chal == nil {
+			return 0, fmt.Errorf("%d without %s", res.StatusCode, chalName)
+		}
+		a.mu.Lock()
+		cred := a.cred
+		a.mu.Unlock()
+		value, realm, algo, aerr := cred.authorize(chal.Value(), "REGISTER", req.Recipient.Addr())
+		a.mu.Lock()
+		a.realm, a.algo = realm, algo
+		a.mu.Unlock()
+		if aerr != nil {
+			*cseq = req.CSeq().SeqNo + 1
+			return 0, aerr
+		}
+		req = req.Clone()
+		req.RemoveHeader("Via")
+		req.CSeq().SeqNo++
+		req.AppendHeader(sip.NewHeader(authName, value))
+		res, err = cli.Do(rctx, req, sipgo.ClientRequestAddVia)
+		if err == nil && res == nil {
+			err = errNoResponse
+		}
+	}
+	*cseq = req.CSeq().SeqNo + 1
+	if err != nil {
+		return 0, fmt.Errorf("no answer from %s: %w", a.host, err)
+	}
+	switch {
+	case res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 407:
+		return 0, fmt.Errorf("wrong username or password (%d %s)", res.StatusCode, res.Reason)
+	case res.StatusCode != 200:
+		return 0, fmt.Errorf("%d %s", res.StatusCode, res.Reason)
+	}
+	return grantedExpiry(res, a.contact, expires), nil
+}
+
+// grantedExpiry: the expires of our Contact in the 200 (servers may shorten it), else the
+// Expires header, else what was asked for.
+func grantedExpiry(res *sip.Response, user string, asked int) time.Duration {
+	secs := asked
+	if h := res.GetHeader("Expires"); h != nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(h.Value())); err == nil {
+			secs = n
+		}
+	}
+	for _, h := range res.GetHeaders("Contact") {
+		v := h.Value()
+		if !strings.Contains(v, "sip:"+user+"@") {
+			continue
+		}
+		if i := strings.Index(strings.ToLower(v), "expires="); i >= 0 {
+			num := v[i+len("expires="):]
+			if j := strings.IndexAny(num, ";,> "); j >= 0 {
+				num = num[:j]
+			}
+			if n, err := strconv.Atoi(num); err == nil {
+				secs = n
+			}
+		}
+	}
+	return time.Duration(max(secs, 30)) * time.Second
+}
+
+// refreshServerIPs keeps the account's server addresses (calls in are only taken from them),
+// looked up again every 10 minutes.
+func (p *sipPBX) refreshServerIPs(ctx context.Context, a *sipAccount) error {
+	a.mu.Lock()
+	fresh := time.Since(a.resolved) < 10*time.Minute
+	a.mu.Unlock()
+	if fresh {
+		return nil
+	}
+	var ips []string
+	if net.ParseIP(a.host) != nil {
+		ips = []string{a.host}
+	} else {
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		var err error
+		if ips, err = p.resolve(rctx, a.host); err != nil || len(ips) == 0 {
+			return fmt.Errorf("host %s not found: %v", a.host, err)
+		}
+	}
+	dest := net.JoinHostPort(a.host, strconv.Itoa(a.port))
+	if a.fromLogin {
+		// A name a user typed may resolve elsewhere later: the addresses are checked again, and
+		// requests go to the checked address, not to the name (which sipgo would look up again)
+		if err := serverAllowed(ctx, p.allowed, a.host, func(context.Context, string) ([]string, error) { return ips, nil }); err != nil {
+			return err
+		}
+		if a.transport != "tls" || p.cfg.SIP.TLSInsecure { // TLS: the certificate check (siptls.go)
+			dest = net.JoinHostPort(ips[0], strconv.Itoa(a.port))
+		}
+	}
+	set := map[string]bool{}
+	for _, ip := range ips {
+		set[ip] = true
+	}
+	a.mu.Lock()
+	a.ips, a.dest, a.resolved = set, dest, time.Now()
+	a.mu.Unlock()
+	return nil
+}
+
+// destination is where an account's requests go (see refreshServerIPs).
+func (a *sipAccount) destination() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.dest != "" {
+		return a.dest
+	}
+	return net.JoinHostPort(a.host, strconv.Itoa(a.port))
+}
+
+func sourceIP(req *sip.Request) string {
+	host, _, err := net.SplitHostPort(req.Source())
+	if err != nil {
+		return req.Source()
+	}
+	return host
+}
+
+// guard keeps a panic in handling one request (sipgo's CANCEL can dereference a missing
+// response, v1.7.4) from taking the whole bridge down: it's logged, and that call is lost.
+func (p *sipPBX) guard(what string, h func(*sip.Request, sip.ServerTransaction)) func(*sip.Request, sip.ServerTransaction) {
+	return func(req *sip.Request, tx sip.ServerTransaction) {
+		defer func() {
+			if r := recover(); r != nil {
+				p.log.Error().Str("request", what).Interface("panic", r).Str("stack", string(debug.Stack())).Msg("handling a SIP request failed")
+			}
+		}()
+		h(req, tx)
+	}
+}
+
+func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
+	src, user := sourceIP(req), req.Recipient.User
+	var args []string
+	secure := false
+	switch {
+	case strings.HasPrefix(user, p.cfg.SIP.PickupPrefix) && p.trunk[src]:
+		args = []string{"pickup", strings.TrimPrefix(user, p.cfg.SIP.PickupPrefix)}
+	case p.trunk[src] && isCallOut(req): // a call out (sipout.go)
+		p.callOut(req, tx)
+		return
+	default:
+		p.mu.Lock()
+		a := p.accounts[user]
+		p.mu.Unlock()
+		if a == nil {
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 404, "Not Found", nil))
+			return
+		}
+		a.mu.Lock()
+		allowed := a.ips[src]
+		a.mu.Unlock()
+		if !allowed {
+			p.log.Warn().Str("from", src).Str("account", user).Msg("INVITE for an account from an address that isn't its server: refused")
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 403, "Forbidden", nil))
+			return
+		}
+		args = []string{"in", a.user}
+		secure = a.transport == "tls" && strings.EqualFold(req.Transport(), "TLS")
+	}
+	d, err := p.dua.ReadInvite(req, tx)
+	if err != nil {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 400, err.Error(), nil))
+		return
+	}
+	leg := &sipLeg{id: d.ID, d: d, offer: req.Body(), secure: secure, final: make(chan struct{})}
+	p.mu.Lock()
+	p.legs[leg.id] = leg
+	p.mu.Unlock()
+	_ = d.Respond(100, "Trying", nil)
+	tx.OnCancel(func(*sip.Request) { go p.gone(leg) })
+
+	ev := ARIEvent{Type: "StasisStart", Args: args}
+	ev.Channel.ID = leg.id
+	ev.Channel.Name = "SIP/" + req.Source()
+	if f := req.From(); f != nil {
+		ev.Channel.Caller.Number, ev.Channel.Caller.Name = f.Address.User, f.DisplayName
+	}
+	p.log.Info().Str("channel", leg.id).Strs("args", args).Str("from", src).Msg("INVITE")
+	p.emit(ev)
+
+	// The transaction ends when this returns: hold it until a final response went out
+	select {
+	case <-leg.final:
+	case <-tx.Done():
+		p.mu.Lock()
+		answered := leg.answered
+		p.mu.Unlock()
+		if answered { // a 2xx ends the INVITE transaction (RFC 6026): the dialog goes on
+			<-leg.final
+		} else {
+			p.gone(leg)
+		}
+	}
+}
+
+func (p *sipPBX) legOf(req *sip.Request) *sipLeg {
+	id, err := sip.DialogIDFromRequestUAS(req)
+	if err != nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.legs[id]
+}
+
+func (p *sipPBX) onAck(req *sip.Request, tx sip.ServerTransaction) {
+	if p.outByeOrAck(req, tx) {
+		return
+	}
+	if leg := p.legOf(req); leg != nil {
+		_ = leg.d.ReadAck(req, tx)
+	}
+}
+
+func (p *sipPBX) onBye(req *sip.Request, tx sip.ServerTransaction) {
+	if p.outByeOrAck(req, tx) {
+		return
+	}
+	leg := p.legOf(req)
+	if leg == nil {
+		_ = tx.Respond(sip.NewResponseFromRequest(req, 481, "Call/Transaction Does Not Exist", nil))
+		return
+	}
+	_ = leg.d.ReadBye(req, tx)
+	p.gone(leg)
+}
+
+// gone: the other side ended the leg (CANCEL, BYE, or the transaction died).
+func (p *sipPBX) gone(leg *sipLeg) {
+	if p.forget(leg.id) == nil {
+		return
+	}
+	leg.finish()
+	var ev ARIEvent
+	ev.Type = "StasisEnd"
+	ev.Channel.ID = leg.id
+	p.emit(ev)
+}
+
+func (p *sipPBX) forget(id string) *sipLeg {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	leg := p.legs[id]
+	delete(p.legs, id)
+	return leg
+}
+
+func (p *sipPBX) leg(ch string) (*sipLeg, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if leg := p.legs[ch]; leg != nil {
+		return leg, nil
+	}
+	return nil, fmt.Errorf("no SIP leg %s", ch)
+}
+
+func (p *sipPBX) Ring(_ context.Context, ch string) error {
+	leg, err := p.leg(ch)
+	if err != nil {
+		return err
+	}
+	return leg.d.Respond(180, "Ringing", nil)
+}
+
+// Answer: nothing on its own; Bridge answers both legs together.
+func (p *sipPBX) Answer(context.Context, string) error { return nil }
+
+// Continue: the call wasn't taken in Element. 480 lets the PBX go on as for an unanswered phone.
+func (p *sipPBX) Continue(_ context.Context, ch string) error {
+	return p.reject(ch, 480, "Temporarily Unavailable")
+}
+
+func (p *sipPBX) Hangup(ctx context.Context, ch string) error {
+	leg, err := p.leg(ch)
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	answered := leg.answered
+	p.mu.Unlock()
+	if !answered {
+		return p.reject(ch, 480, "Temporarily Unavailable")
+	}
+	p.forget(ch)
+	bctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return leg.d.Bye(bctx)
+}
+
+func (p *sipPBX) reject(ch string, code int, reason string) error {
+	leg := p.forget(ch)
+	if leg == nil {
+		return fmt.Errorf("no SIP leg %s", ch)
+	}
+	defer leg.finish()
+	return leg.d.Respond(code, reason, nil)
+}
+
+// Bridge answers the caller's leg (a) and LiveKit's leg (b) with each other's media address.
+func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
+	if len(channels) != 2 {
+		return "", fmt.Errorf("bridge: want 2 channels, got %d", len(channels))
+	}
+	a, err := p.leg(channels[0])
+	if err != nil {
+		return "", err
+	}
+	b, err := p.leg(channels[1])
+	if err != nil {
+		return "", err
+	}
+	toA, toB, err := joinSDP(a.offer, b.offer, a.secure)
+	if err != nil {
+		_ = p.reject(a.id, 488, "Not Acceptable Here")
+		_ = p.reject(b.id, 488, "Not Acceptable Here")
+		return "", err
+	}
+	p.log.Info().Bool("srtp", joinedSRTP(toA)).Msg("call in joined")
+	p.mu.Lock()
+	a.answered, b.answered = true, true
+	p.mu.Unlock()
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i, x := range []struct {
+		leg *sipLeg
+		sdp []byte
+	}{{a, toA}, {b, toB}} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer x.leg.finish()
+			errs[i] = x.leg.d.RespondSDP(x.sdp) // returns once ACKed
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return "", err
+		}
+	}
+	return "sip:" + a.id, nil
+}
+
+// DestroyBridge: nothing to destroy, the legs are joined by their SDP only.
+func (p *sipPBX) DestroyBridge(context.Context, string) error { return nil }
