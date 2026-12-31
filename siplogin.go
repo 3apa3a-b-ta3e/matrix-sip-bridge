@@ -46,9 +46,10 @@ func (p *sipPBX) loginOf(user string) *sipAccount {
 // HasLogin: the user has an account through the bot.
 func (p *sipPBX) HasLogin(user string) bool { return p.loginOf(user) != nil }
 
-// Login registers a user's SIP account with the password, replacing an earlier login of theirs.
-// If the server accepts it, the account stays registered, and Login returns the credential to
-// keep: HA1 for the realm and algorithm the server asked for, not the password.
+// Login registers a user's SIP account with the password. If the server accepts it, the account
+// stays registered in place of an earlier login of theirs, and Login returns the credential to
+// keep: HA1 for the realm and algorithm the server asked for, not the password. If it doesn't, the
+// earlier login goes on untouched: it is only stopped once the new one works.
 func (p *sipPBX) Login(ctx context.Context, user, server, transport, username, password string) (SIPCred, error) {
 	if _, ok := p.configured(user); ok {
 		return SIPCred{}, errors.New("your SIP account is set up by the administrator")
@@ -63,16 +64,23 @@ func (p *sipPBX) Login(ctx context.Context, user, server, transport, username, p
 	if !running {
 		return SIPCred{}, errors.New("the bridge's SIP side isn't running yet; try again in a minute")
 	}
-	if old := p.loginOf(user); old != nil {
-		p.removeAccount(old)
-	}
 	first := make(chan error, 1) // its loop clears a.first once it has answered
 	a := &sipAccount{user: user, contact: loginContact(user, host, username), username: username,
 		transport: transport, host: host, port: port, fromLogin: true,
 		cred: SIPCred{Username: username, Password: password}, first: first}
-	if err := p.addAccount(a); err != nil {
-		return SIPCred{}, err
+	p.mu.Lock()
+	if p.trials[user] != nil {
+		p.mu.Unlock()
+		return SIPCred{}, errors.New("a login of yours is being tried already")
 	}
+	p.trials[user] = a
+	p.startLocked(a)
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.trials, user)
+		p.mu.Unlock()
+	}()
 	select {
 	case err = <-first:
 	case <-time.After(loginWait):
@@ -80,22 +88,47 @@ func (p *sipPBX) Login(ctx context.Context, user, server, transport, username, p
 	case <-ctx.Done():
 		err = ctx.Err()
 	}
+	if err == nil {
+		err = a.keepHA1()
+	}
+	old := p.loginOf(user)
+	sameContact := old != nil && old.contact == a.contact && old.transport == a.transport && old.port == a.port
 	if err != nil {
+		// Unregistering would take the earlier login's registration with it if it has the same
+		// contact at the same server
+		a.replaced.Store(sameContact)
 		p.removeAccount(a)
 		return SIPCred{}, err
 	}
+	p.mu.Lock()
+	if old != nil && p.accounts[old.contact] == old {
+		delete(p.accounts, old.contact)
+	}
+	p.accounts[a.contact] = a
+	p.mu.Unlock()
+	if old != nil {
+		old.replaced.Store(sameContact)
+		p.removeAccount(old)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cred, nil
+}
+
+// keepHA1 replaces the password of an account that has registered by what the server's challenge
+// needs from now on.
+func (a *sipAccount) keepHA1() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.realm == "" { // the server never asked for credentials: nothing to keep but the username
-		a.cred = SIPCred{Username: username}
-		return a.cred, nil
+		a.cred = SIPCred{Username: a.username}
+		return nil
 	}
 	hashed, err := a.cred.withHA1(a.realm, a.algo)
-	if err != nil {
-		return SIPCred{}, err
+	if err == nil {
+		a.cred = hashed
 	}
-	a.cred = hashed
-	return hashed, nil
+	return err
 }
 
 // Restore registers a login kept from an earlier run (its HA1, no password).
@@ -125,6 +158,12 @@ func (p *sipPBX) StatusOf(user string) (RegStatus, bool, bool) {
 	}
 	if a, ok := p.configured(user); ok {
 		return a.status(), true, true
+	}
+	p.mu.Lock()
+	trial := p.trials[user]
+	p.mu.Unlock()
+	if trial != nil {
+		return trial.status(), true, false
 	}
 	return RegStatus{}, false, false
 }

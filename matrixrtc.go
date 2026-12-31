@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"time"
 )
 
 // What Element Call (0.26, compatibility mode) and lk-jwt-service agree on; see
@@ -51,4 +52,38 @@ func IsActiveMembership(content map[string]any) bool {
 	dev, _ := content["device_id"].(string)
 	_, focus := content["focus_active"]
 	return dev != "" && focus
+}
+
+// CallMember is one call membership event. Its times are the homeserver's, whose clock may differ
+// from the bridge's: Timestamp (origin_server_ts), and Age, how long ago that was.
+type CallMember struct {
+	StateKey  string
+	Content   map[string]any
+	Timestamp int64 // milliseconds
+	Age       time.Duration
+}
+
+func number(v any) (int64, bool) {
+	f, ok := v.(float64) // how encoding/json reads numbers
+	return int64(f), ok
+}
+
+// created is when the member joined the call: a client repeats created_ts in every later version
+// of its membership, and leaves it out of the first.
+func (m CallMember) created() int64 {
+	if ts, ok := number(m.Content["created_ts"]); ok {
+		return ts
+	}
+	return m.Timestamp
+}
+
+// refresh: a later version of a membership, not the join itself.
+func (m CallMember) refresh() bool {
+	return m.Timestamp-m.created() > staleJoin.Milliseconds()
+}
+
+// expired: nobody counts this membership any more.
+func (m CallMember) expired() bool {
+	expires, ok := number(m.Content["expires"])
+	return ok && m.Timestamp > 0 && m.created()+expires < m.Timestamp+m.Age.Milliseconds()
 }

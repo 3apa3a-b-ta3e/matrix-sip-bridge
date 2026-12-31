@@ -19,6 +19,7 @@ type fakeMatrix struct {
 	log       []string
 	encrypted map[string]bool
 	members   map[string]string // room -> the user's membership (default join)
+	inCall    map[string]bool   // room -> the ghost's call membership is active
 }
 
 func (f *fakeMatrix) add(s string) { f.mu.Lock(); f.log = append(f.log, s); f.mu.Unlock() }
@@ -70,10 +71,18 @@ func (f *fakeMatrix) Notice(_ context.Context, g, r, text string) error {
 	return nil
 }
 
+func (f *fakeMatrix) InCall(_ context.Context, g, r string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inCall[r], nil
+}
+
 type fakeLiveKit struct {
 	mu      sync.Mutex
 	answer  chan error // what Dial returns
-	present bool
+	present bool       // the phone
+	alone   bool       // nobody else
+	rooms   map[string]bool
 	dialled []DialRequest
 	removed []string
 }
@@ -94,11 +103,17 @@ func (f *fakeLiveKit) Dial(ctx context.Context, req DialRequest) error {
 		return ctx.Err()
 	}
 }
-func (f *fakeLiveKit) Present(context.Context, string, string) (bool, error) {
+func (f *fakeLiveKit) Present(context.Context, string, string) (bool, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.present, nil
+	return f.present, !f.alone, nil
 }
+func (f *fakeLiveKit) ActiveRooms(context.Context) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rooms, nil
+}
+func (f *fakeLiveKit) count() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.dialled) }
 func (f *fakeLiveKit) Remove(_ context.Context, room, id string) error {
 	f.mu.Lock()
 	f.removed = append(f.removed, id)
@@ -134,7 +149,11 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for: %s", what)
 }
 
-var joined = map[string]any{"device_id": "DEV", "focus_active": map[string]any{"type": "livekit"}}
+// The user's client joining and leaving the call.
+var (
+	joined = CallMember{StateKey: "_DEV", Content: map[string]any{"device_id": "DEV", "focus_active": map[string]any{"type": "livekit"}}}
+	left   = CallMember{StateKey: "_DEV", Content: map[string]any{}}
+)
 
 func TestOutboundCallPhoneHangsUp(t *testing.T) {
 	b, mx, lk := newTestBridge(t)
@@ -169,7 +188,7 @@ func TestUserHangsUp(t *testing.T) {
 	b.OnCallMember(ctx, "!r:k", "@u:k", joined)
 	lk.answer <- nil
 	eventually(t, "membership", func() bool { return mx.has("membership set !r:k") })
-	b.OnCallMember(ctx, "!r:k", "@u:k", map[string]any{})
+	b.OnCallMember(ctx, "!r:k", "@u:k", left)
 	if !mx.has("membership clear !r:k") || !mx.has("notice !r:k Call with 102 ended") {
 		t.Fatalf("log %v", mx.log)
 	}
@@ -185,10 +204,11 @@ func TestNoAnswerAndCancel(t *testing.T) {
 	b.OnCallMember(ctx, "!r:k", "@u:k", joined)
 	lk.answer <- errors.New("twirp error unavailable: sip status 486 Busy Here")
 	eventually(t, "busy notice", func() bool { return mx.has("notice !r:k Call to 102: busy.") })
-	// next attempt, cancelled by the user while ringing
+	// next attempt (leaving the call, and joining it again), cancelled by the user while ringing
+	b.OnCallMember(ctx, "!r:k", "@u:k", left)
 	b.OnCallMember(ctx, "!r:k", "@u:k", joined)
 	eventually(t, "second dial", func() bool { lk.mu.Lock(); defer lk.mu.Unlock(); return len(lk.dialled) == 2 })
-	b.OnCallMember(ctx, "!r:k", "@u:k", map[string]any{})
+	b.OnCallMember(ctx, "!r:k", "@u:k", left)
 	eventually(t, "cancel notice", func() bool { return mx.has("notice !r:k Call to 102 cancelled.") })
 	if mx.has("membership set") {
 		t.Fatal("membership published for an unanswered call")
@@ -284,7 +304,7 @@ func TestCallTo(t *testing.T) {
 	if lk.dialled[0].To != "15551234567" {
 		t.Fatalf("dialled %+v", lk.dialled[0])
 	}
-	b.OnCallMember(ctx, "!new:k", "@boss:k", map[string]any{})
+	b.OnCallMember(ctx, "!new:k", "@boss:k", left)
 	// The user left the room: a new one
 	mx.mu.Lock()
 	mx.members = map[string]string{"!new:k": "leave"}

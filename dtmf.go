@@ -104,36 +104,27 @@ func (b *Bridge) OnMessage(ctx context.Context, room, sender, body string) {
 // SendDTMF sends digits as SIP INFO in the PBX's dialog of the user's call: a call in by its
 // channel (the PBX's leg), a call out by the user (the one whose PBX leg is answered).
 func (p *sipPBX) SendDTMF(ctx context.Context, user, channel, digits string) error {
-	var do func(ctx context.Context, req *sip.Request) (*sip.Response, error)
-	var target sip.Uri
-	var transport string
+	var m *media
 	p.mu.Lock()
 	if channel != "" {
-		leg := p.legs[channel]
-		if leg != nil && leg.answered {
-			do, transport = leg.d.Do, leg.d.InviteRequest.Transport()
-			if c := leg.d.InviteRequest.Contact(); c != nil {
-				target = c.Address
-			}
+		if leg := p.legs[channel]; leg != nil {
+			m = leg.media
 		}
 	} else {
 		for _, oc := range p.outs {
 			if oc.user != user || oc.done {
 				continue
 			}
-			if oc.pbx == nil {
+			if oc.media == nil {
 				p.mu.Unlock()
 				return errNotAnswerd
 			}
-			do, transport = oc.pbx.Do, oc.pbx.InviteRequest.Transport()
-			if c := oc.pbx.InviteResponse.Contact(); c != nil {
-				target = c.Address
-			}
+			m = oc.media
 			break
 		}
 	}
 	p.mu.Unlock()
-	if do == nil || target.Host == "" {
+	if m == nil {
 		return errNoCall
 	}
 	// One digit at a time, each confirmed, as a phone would send them
@@ -142,15 +133,11 @@ func (p *sipPBX) SendDTMF(ctx context.Context, user, channel, digits string) err
 			time.Sleep(dtmfPause)
 			continue
 		}
-		req := sip.NewRequest(sip.INFO, *target.Clone())
-		req.SetTransport(transport)
-		req.AppendHeader(sip.NewHeader("Content-Type", "application/dtmf-relay"))
-		req.SetBody([]byte(fmt.Sprintf("Signal=%c\r\nDuration=250\r\n", r)))
 		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		res, err := do(rctx, req)
+		res, _, tx, err := m.pbx.send(rctx, sip.INFO, fmt.Appendf(nil, "Signal=%c\r\nDuration=250\r\n", r), "application/dtmf-relay")
 		cancel()
-		if err == nil && res == nil {
-			err = errNoResponse
+		if tx != nil {
+			tx.Terminate()
 		}
 		if err != nil {
 			return fmt.Errorf("the PBX didn't answer: %w", err)
