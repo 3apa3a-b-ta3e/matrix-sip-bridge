@@ -117,3 +117,7 @@ ARI; `main.go`, `matrix.go`, `livekit.go` and `ari.go` are the thin real clients
 ## Acknowledgements
 
 Claude Code was very helpful making this.
+
+## License
+
+AGPL-3.0-or-later. See [LICENSE](LICENSE).
