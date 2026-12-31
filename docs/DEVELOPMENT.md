@@ -45,6 +45,18 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
   lk-jwt-service 0.10 derives it (`m.call#room`). With 0.9.0 of the bridge and 0.10 of
   lk-jwt-service every call failed: "update room failed: not found". **Needs lk-jwt-service 0.10+.**
 
+- **Not released yet, not field-tested** (tests against fakes only):
+  - a membership Element publishes again after the phone hung up doesn't redial;
+  - hang-ups at any moment of a call's setup end it on both sides, calls nobody is in end after a
+    minute, calls end when the bridge stops, leftovers are cleaned up at start;
+  - a failed `login` keeps the earlier one; late passwords are deleted too;
+  - re-INVITE and UPDATE (REGISTRATION.md, "Changes during a call");
+  - `dialling` and `limits`; livekit-sip's INVITEs only for calls the bridge asked for; ARI's password
+    in a header.
+
+  **When upgrading:** the limits have defaults (2 calls at a time and 60 calls out an hour per user,
+  4 hours a call), and a `trunk_from` entry that isn't an address or a network now stops the bridge.
+
 ## Code map
 
 | File | What |
@@ -58,6 +70,10 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
 | `sippbx.go` | registration mode: listener, accounts, REGISTER/keepalive, calls in, the pickup leg |
 | `sipout.go` | registration mode: calls out (B2BUA towards the PBX) |
 | `sdpjoin.go` | the SDP join for calls in, SRTP keys (both directions) |
+| `reinvite.go` | registration mode: changes during a call (re-INVITE, UPDATE), requests in a dialog |
+| `cleanup.go` | ending calls at stop, clearing leftovers at start, catching up after a lost ARI connection |
+| `dialrules.go` | what may be dialled, limits |
+| `queue.go` | Matrix events in order, one queue per room |
 | `dtmf.go` | DTMF: digits typed in a phone room during a call, sent as SIP INFO |
 | `sipcred.go`, `siplogin.go`, `siptls.go` | digest (password or HA1), logins at runtime, TLS config |
 | `bot.go`, `logins.go`, `allow.go` | the bot's dialogue, the encrypted login store, allowlists |
@@ -98,13 +114,11 @@ registration mode.
 
 ## Next (rough order)
 
-1. **Re-INVITEs** (hold, session timers, codec changes): not handled. Over a long call a PBX with
-   session timers refreshes with a re-INVITE (or UPDATE); the bridge must answer it (keeping the
-   SDP, keys included) or the PBX may drop the call. Test with a call longer than the PBX's
-   session-expires (Asterisk: 1800 s by default if timers are on), and hold/resume from a desk phone.
+The open issues on GitHub are the full list. To try with real devices first:
+
+1. **Changes during a call:** a call longer than the PBX's session timer (Asterisk: 1800 s by default
+   if timers are on), and hold/resume from a desk phone.
 2. **Field-test 0.8.0's early media** with a carrier announcement (an unreachable mobile number).
 3. **Field-test DTMF** (0.9.0) with a menu (voicemail `*97`, an IVR).
-4. **Re-INVITE to livekit-sip** when the PBX's 200 has other media than its 183 (logged today).
-5. **PBXs that challenge INVITEs** to the registered contact: answer with the account's credentials.
-6. **Several logins**: more than one user, and one user on two PBXs (today: one login per user).
-7. ARI mode and registration mode side by side (not needed so far).
+4. **Several logins**: more than one user, and one user on two PBXs (today: one login per user).
+5. ARI mode and registration mode side by side (not needed so far).
