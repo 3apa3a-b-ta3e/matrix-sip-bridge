@@ -126,7 +126,7 @@ func TestSIPLoginOverTLS(t *testing.T) {
 	}
 
 	// A call out goes over TLS too
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOfferSRTP), sip.NewHeader("X-Matrix-User", "@v:k"), sip.NewHeader("Content-Type", "application/sdp"))
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOfferSRTP), asked(p, "@v:k", "5551234"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestSIPLoginOverTLS(t *testing.T) {
 	}
 
 	// A PBX requiring SRTP refuses the optional offer (488): the call goes again as RTP/SAVP
-	sv, err := lk.dc.Invite(ctx, bridgeURI(p, "savp"), []byte(lkOfferSRTP), sip.NewHeader("X-Matrix-User", "@v:k"), sip.NewHeader("Content-Type", "application/sdp"))
+	sv, err := lk.dc.Invite(ctx, bridgeURI(p, "savp"), []byte(lkOfferSRTP), asked(p, "@v:k", "savp"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}

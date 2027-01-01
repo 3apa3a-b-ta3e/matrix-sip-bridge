@@ -95,7 +95,7 @@ framework is for message bridges; this one carries calls and a few notices.
 The ghost's membership is the legacy state event Element Call uses (state key
 `_<ghost>_SIPBRIDGE_m.call`, `foci_preferred` = the LiveKit service URL exactly as the homeserver
 advertises it), published while its phone leg is up or ringing and cleared (`{}`) on hang-up. A
-membership left behind by a crash expires after 4 hours. **Later:** a Synapse delayed leave event
+membership left behind by a crash is cleared at the next start, or expires after 4 hours. **Later:** a Synapse delayed leave event
 (MSC4140), kept fresh while the call is up, so a crash clears it within a minute; **(to verify)**
 delayed events for appservice-masqueraded users.
 
@@ -113,13 +113,16 @@ users:
   recording treat the call as that extension's.
 - **Calls in** for that extension ring the user.
 - Users not in the table can't call (a notice says so); numbers longer than 6 digits need
-  `outside: true`.
+  `outside: true`. Patterns and limits: README, "What may be dialled".
 
 ## Calls out (Matrix → phone)
 
 1. The user starts a call in a phone room. The bridge sees their membership arrive (the
    appservice receives the room's state events because the ghost is a member).
-2. Checks: user in the table, `outside` for external numbers, no call in this room already.
+2. Checks: user in the table, the number allowed, limits, no call in this room already. The
+   membership has to be a fresh join: Element publishes it again during a call (to extend it), and
+   one that comes after the phone hung up must not dial the number again. The user leaves the call
+   and joins again to redial.
 3. `CreateSIPParticipant`: the outbound trunk, `sip_call_to` = the number, `room_name` = the
    call's LiveKit room, `participant_identity` = the ghost's, `wait_until_answered`, dial tone
    played into the call while it rings, header `X-Matrix-Extension`.
@@ -127,7 +130,9 @@ users:
    a notice says which.
 5. The phone hangs up: noticed by asking LiveKit every 3 s whether the ghost's participant is still
    there (no webhooks needed); the membership is cleared and a notice gives the duration. The user
-   leaves: the bridge removes the SIP participant, and the PBX hangs up.
+   leaves: the bridge removes the SIP participant, and the PBX hangs up. The same check ends calls
+   nobody is in any more (Element closed without leaving: after a minute) and those over
+   `max_minutes`.
 
 ## Calls in (phone → Matrix)
 
@@ -189,8 +194,9 @@ Element X (iOS):
   but Element rings only in rooms the user has joined. From the second call on, it rings.
 - **Busy:** a call in while the user's room with that number already has a call goes straight back
   to the dialplan.
-- **Restarts:** calls in progress aren't resumed. A restart of the bridge, or a lost ARI
-  websocket, drops calls in (Asterisk takes channels out of a Stasis app whose websocket is gone).
+- **Restarts:** calls in progress are ended, not resumed (README, "Restarts"). A lost ARI websocket
+  doesn't end them: Asterisk keeps the channels in the Stasis application. Once it's back, the
+  bridge compares its calls with the application's channels and ends those that hung up meanwhile.
 - **State** is a JSON file of phone rooms (`state_path`), not a database.
 - **Unencrypted rooms only** (see above).
 
@@ -204,11 +210,12 @@ Element X (iOS):
 
 ## Security
 
-- Outside calls cost money and invite fraud: only users with `outside: true` may dial them, and
-  the PBX's own routes still decide what's dialable. **Later:** per-user limits on concurrent calls
-  and calls per hour.
+- Outside calls cost money and invite fraud: only users with `outside: true` may dial them, patterns
+  and limits narrow that down (README, "What may be dialled"), and the PBX's own routes still decide
+  what's dialable.
 - ARI: a user of its own, reachable only from where the bridge runs, used only for the bridge's
-  Stasis application's channels.
+  Stasis application's channels. The password goes in a header, never in a URL. Over plain `http` to
+  another host it can be read on the way (the bridge warns): use `https`, or a network of their own.
 - The SIP trunk between livekit-sip and the PBX should accept only each other's address.
 - Phone rooms are unencrypted, and the room topic says so.
 - The bridge's LiveKit key needs to create SIP participants, list and remove participants; nothing
@@ -221,7 +228,7 @@ Element X (iOS):
 | M0 ✅ | the inbound mechanism with ARI, without the bridge |
 | M1 ✅ | calls out: ghosts, DM a number, call it; caller ID |
 | M2 ✅ | calls in: extension → Stasis → Element rings → answer / decline / miss |
-| M3 | daily use: busy handling, keeping calls across restarts, delayed-event cleanup, call limits, a database, ringing for the first call from a new number |
+| M3 | daily use: busy handling, keeping calls across restarts, delayed-event cleanup, a database, ringing for the first call from a new number |
 | M4 | clients and docs: Element Desktop config, user guide |
 
 ## Open questions

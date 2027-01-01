@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/twitchtv/twirp"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -59,6 +61,9 @@ func (c *lkClient) Dial(ctx context.Context, r DialRequest) error {
 		WaitUntilAnswered:   true,
 		RingingTimeout:      durationpb.New(r.Ring),
 	}
+	if r.MaxLength > 0 {
+		req.MaxCallDuration = durationpb.New(r.MaxLength)
+	}
 	// LiveKit answers "unavailable: no response from servers" within a second when no livekit-sip
 	// claimed the request on its bus (seen on the first request after LiveKit restarted): cheap
 	// to try again while the user waits in the call
@@ -82,7 +87,8 @@ var (
 )
 
 // dialHeaders: who is calling, for the PBX's from-livekit context (ARI mode: the extension) and
-// for the bridge's own SIP side (registration mode: the Matrix user, whose account calls).
+// for the bridge's own SIP side (registration mode: the Matrix user, whose account calls, and the
+// call's one-time name, which shows that the bridge asked for it).
 func dialHeaders(r DialRequest) map[string]string {
 	h := map[string]string{}
 	if r.Extension != "" {
@@ -91,28 +97,61 @@ func dialHeaders(r DialRequest) map[string]string {
 	if r.User != "" && !r.Pickup {
 		h["X-Matrix-User"] = r.User
 	}
+	if r.CallID != "" {
+		h[callIDHeader] = r.CallID
+	}
 	return h
 }
+
+const callIDHeader = "X-Matrix-Call"
 
 // noSIPServer: LiveKit found no livekit-sip to take the request (nothing was dialled).
 func noSIPServer(err error) bool {
 	return strings.Contains(err.Error(), "no response from servers")
 }
 
-func (c *lkClient) Present(ctx context.Context, room, identity string) (bool, error) {
+func (c *lkClient) Present(ctx context.Context, room, identity string) (phone, others bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, lkTimeout)
+	defer cancel()
 	resp, err := c.rooms.ListParticipants(ctx, &livekit.ListParticipantsRequest{Room: room})
+	var te twirp.Error
+	if errors.As(err, &te) && te.Code() == twirp.NotFound { // the room is gone, and everyone in it
+		return false, false, nil
+	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	for _, p := range resp.GetParticipants() {
-		if p.GetIdentity() == identity {
-			return true, nil
+		switch {
+		case p.GetIdentity() == identity:
+			phone = true
+		case p.GetState() != livekit.ParticipantInfo_DISCONNECTED:
+			others = true
 		}
 	}
-	return false, nil
+	return phone, others, nil
+}
+
+// lkTimeout bounds LiveKit's quick requests.
+const lkTimeout = 10 * time.Second
+
+func (c *lkClient) ActiveRooms(ctx context.Context) (map[string]bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, lkTimeout)
+	defer cancel()
+	resp, err := c.rooms.ListRooms(ctx, &livekit.ListRoomsRequest{})
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, r := range resp.GetRooms() {
+		out[r.GetName()] = true
+	}
+	return out, nil
 }
 
 func (c *lkClient) Remove(ctx context.Context, room, identity string) error {
+	ctx, cancel := context.WithTimeout(ctx, lkTimeout)
+	defer cancel()
 	_, err := c.rooms.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{Room: room, Identity: identity})
 	return err
 }

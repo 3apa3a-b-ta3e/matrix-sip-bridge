@@ -136,6 +136,15 @@ func (m asMatrix) SetMembership(ctx context.Context, ghost, room string, content
 	return resp.EventID.String(), nil
 }
 
+func (m asMatrix) InCall(ctx context.Context, ghost, room string) (bool, error) {
+	var c map[string]any
+	err := m.intent(ghost).StateEvent(ctx, id.RoomID(room), callMemberEventType, MembershipStateKey(ghost, ghostDevice), &c)
+	if errors.Is(err, mautrix.MNotFound) || errors.Is(err, mautrix.MForbidden) { // never set; not in the room any more
+		return false, nil
+	}
+	return IsActiveMembership(c), err
+}
+
 // Notify rings `user` for the ghost's call in the room (docs/DESIGN.md, "Ringing test"):
 // the mention is what makes Synapse push it; it refers to the ghost's membership event.
 func (m asMatrix) Notify(ctx context.Context, ghost, room, user, membershipEvent string, lifetime time.Duration) (string, error) {

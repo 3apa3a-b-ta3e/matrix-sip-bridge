@@ -61,12 +61,19 @@ livekit:
   outbound_trunk: freepbx           # livekit-sip outbound trunk name
   ring_seconds: 45                  # how long calls out and calls in ring
 ari:                                # optional; without it, calls out only
-  url: http://pbx:8088
+  url: http://pbx:8088              # https if anything but the bridge can see this traffic
   user: sip-bridge                  # the password: SIPBRIDGE_ARI_PASSWORD
   app: sip-bridge                   # Stasis app (default sip-bridge)
   pickup_prefix: "*7718"            # (default)
 users:                              # who may call, as which extension; calls in to it ring them
   "@alice:example.com": { extension: "201", outside: false }   # outside: may call >6-digit numbers
+dialling:                           # optional, see "What may be dialled"
+  deny: [ "^00", "^1900" ]
+limits:                             # optional; these are the defaults
+  max_concurrent: 2                 # calls at the same time, per user
+  max_per_hour: 60                  # calls out started in an hour, per user
+  max_total: 0                      # calls at the same time, all users (0: no limit)
+  max_minutes: 240                  # the length of a call, both ways
 state_path: /data/rooms.json        # the phone rooms (keep /data on a volume)
 ```
 
@@ -76,6 +83,45 @@ it's empty, the bridge still runs and logs that calls in are off).
 Registration mode (`pbx.mode: register`) replaces `ari` with a `sip` section and, for logins
 through the bot, `logins_allowed`, `servers_allowed` and `SIPBRIDGE_CREDENTIALS_KEY`:
 [docs/REGISTRATION.md](docs/REGISTRATION.md#config).
+
+### What may be dialled
+
+The PBX's own routes and permissions are the real limit. These settings are there so that a
+compromised Matrix account, or a client gone wrong, can't use all of them:
+
+- **`outside: true`** (per user) allows numbers longer than 6 digits. Everyone else can call
+  extensions and feature codes only.
+- **`dialling.allow` and `dialling.deny`**, for everyone, and **`allow` and `deny`** in a user's entry
+  under `users`: regular expressions over the number as it is dialled (digits, a leading `*` for
+  feature codes, no `+`). An `allow` pattern has to match the whole number. A `deny` pattern matches
+  anywhere in it, so anchor it with `^` for a prefix.
+  1. A number that any `deny` matches, the global ones or the user's, is refused.
+  2. A user with an `allow` list of their own may call what it matches and nothing else, whatever
+     `outside` and the global `allow` say.
+  3. For the others, the number has to match the global `allow`, if there is one, and outside
+     numbers need `outside: true`.
+- **`limits`** end what gets through anyway. `0` means no limit; leaving one out means the default.
+  A call longer than `max_minutes` is hung up.
+
+```yaml
+dialling:
+  deny: [ "^\\*7", "^00" ]                    # call forwarding codes, international numbers
+users:
+  "@alice:example.com": { extension: "201", outside: true }
+  "@lobby:example.com": { extension: "202", allow: [ "2\\d\\d", "\\*43" ] }   # extensions 2xx and the echo test
+```
+
+A pattern that isn't a valid regular expression, or a `deny` that matches everything, stops the
+bridge at start. A refused call gets a notice in the phone room.
+
+### Restarts
+
+Calls end when the bridge stops: nobody could hang them up otherwise. Ending them and
+unregistering takes up to about 9 seconds, so don't set the container's stop timeout below Docker's
+default of 10 s. After a crash, what was left behind is cleaned up at the next start: phones still in LiveKit's rooms, ghosts
+still shown in calls, and (ARI) channels no call knows. In registration mode, the PBX's side of a call
+that was up during a crash can't be ended by the bridge any more: the PBX ends it when its RTP timeout
+runs out (Asterisk: `rtp_timeout` on the endpoint), so set one.
 
 Appservice registration (Synapse's `app_service_config_files`; the same file is mounted for the
 bridge):
@@ -112,7 +158,8 @@ go test -tags goolm -race ./...
 ```
 
 The tests drive the call logic (`calls.go`, `inbound.go`) through fakes of Matrix, LiveKit and
-ARI; `main.go`, `matrix.go`, `livekit.go` and `ari.go` are the thin real clients.
+the PBX, and registration mode with real SIP on loopback; `main.go`, `matrix.go`, `livekit.go` and
+`ari.go` are the thin real clients.
 
 ## Acknowledgements
 

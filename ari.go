@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -120,21 +121,43 @@ func (a *ariClient) DestroyBridge(ctx context.Context, id string) error {
 	return err
 }
 
+// Channels lists the channels in the Stasis application.
+func (a *ariClient) Channels(ctx context.Context) (map[string]bool, error) {
+	body, err := a.do(ctx, http.MethodGet, "/applications/"+url.PathEscape(a.app), nil)
+	if err != nil {
+		return nil, err
+	}
+	var app struct {
+		ChannelIDs []string `json:"channel_ids"`
+	}
+	if err := json.Unmarshal(body, &app); err != nil {
+		return nil, fmt.Errorf("ARI: the application's channels: %w", err)
+	}
+	out := map[string]bool{}
+	for _, ch := range app.ChannelIDs {
+		out[ch] = true
+	}
+	return out, nil
+}
+
 // ariPingEvery is how often the event websocket is checked.
 var ariPingEvery = 30 * time.Second
 
 // Events connects to the application's event websocket and calls handle for each event until
-// ctx ends, reconnecting after errors. Asterisk drops channels from a Stasis app whose websocket
-// is gone, so a call in progress may be lost across a reconnect; new calls work again at once.
-func (a *ariClient) Events(ctx context.Context, log zerolog.Logger, handle func(ARIEvent)) {
-	ws := strings.Replace(a.base, "http", "ws", 1) + "/events?" + url.Values{
-		"app": {a.app}, "api_key": {a.user + ":" + a.pass}}.Encode()
+// ctx ends, reconnecting after errors. While the connection is down, Asterisk keeps the channels
+// that are in the Stasis application (their events are lost) and refuses new ones; connected runs
+// (in the background) each time the connection is up, to catch up with what was missed.
+func (a *ariClient) Events(ctx context.Context, log zerolog.Logger, handle func(ARIEvent), connected func()) {
+	ws := strings.Replace(a.base, "http", "ws", 1) + "/events?" + url.Values{"app": {a.app}}.Encode()
+	// The login goes in a header, as for the other requests: URLs end up in proxies' logs
+	auth := http.Header{"Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte(a.user+":"+a.pass))}}
 	for wait := time.Second; ctx.Err() == nil; {
-		conn, _, err := websocket.Dial(ctx, ws, nil)
+		conn, _, err := websocket.Dial(ctx, ws, &websocket.DialOptions{HTTPHeader: auth})
 		if err != nil {
-			log.Warn().Err(redact(err, a.pass)).Dur("retry_in", wait).Msg("ARI events: can't connect")
+			log.Warn().Err(err).Dur("retry_in", wait).Msg("ARI events: can't connect")
 		} else {
 			log.Info().Str("app", a.app).Msg("ARI events: connected")
+			go connected()
 			wait = time.Second
 			conn.SetReadLimit(1 << 20)
 			// A connection that died silently (a NAT or VPN restarted in between) would block
@@ -154,7 +177,7 @@ func (a *ariClient) Events(ctx context.Context, log zerolog.Logger, handle func(
 					err := conn.Ping(tctx)
 					cancel()
 					if err != nil && pctx.Err() == nil {
-						log.Warn().Err(redact(err, a.pass)).Msg("ARI events: no answer to ping; reconnecting")
+						log.Warn().Err(err).Msg("ARI events: no answer to ping; reconnecting")
 						_ = conn.CloseNow()
 						return
 					}
@@ -163,7 +186,7 @@ func (a *ariClient) Events(ctx context.Context, log zerolog.Logger, handle func(
 			for {
 				_, data, err := conn.Read(ctx)
 				if err != nil {
-					log.Warn().Err(redact(err, a.pass)).Msg("ARI events: disconnected")
+					log.Warn().Err(err).Msg("ARI events: disconnected")
 					break
 				}
 				var ev ARIEvent
@@ -184,12 +207,4 @@ func (a *ariClient) Events(ctx context.Context, log zerolog.Logger, handle func(
 			wait *= 2
 		}
 	}
-}
-
-// redact keeps the ARI password out of logged errors (the websocket URL carries it).
-func redact(err error, secret string) error {
-	if err == nil || secret == "" {
-		return err
-	}
-	return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), url.QueryEscape(secret), "***"))
 }

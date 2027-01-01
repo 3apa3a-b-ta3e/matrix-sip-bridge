@@ -9,6 +9,7 @@ import (
 	"context"
 	"flag"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -48,6 +49,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// The connection to the PBX outlives ctx: the calls are ended over it first
+	pbxCtx, stopPBX := context.WithCancel(context.Background())
+	defer stopPBX()
 
 	// LiveKit may still be starting when the stack comes up together: wait for it (2 minutes)
 	var lk *lkClient
@@ -119,7 +123,7 @@ func main() {
 			blog.Info().Int("logins", len(logins.Users())).Strs("logins_allowed", cfg.LoginsAllowed).Strs("servers_allowed", cfg.ServersAllowed).Msg("logins through the bot are on")
 		}
 		sipDone = make(chan struct{})
-		go func() { defer close(sipDone); sp.Run(ctx) }()
+		go func() { defer close(sipDone); sp.Run(pbxCtx) }()
 		slog.Info().Str("listen", cfg.SIP.Listen).Str("advertise", cfg.SIP.Advertise).Int("accounts", len(sp.accounts)).Msg("registration mode")
 	case cfg.ARIOff != "":
 		log.Warn().Str("why", cfg.ARIOff).Msg("calls in are off")
@@ -132,71 +136,94 @@ func main() {
 		} else {
 			alog.Info().Str("asterisk", v).Msg("ARI reachable")
 		}
-		go ari.Events(ctx, alog, b.OnARI)
+		if plainRemote(cfg.ARI.URL) {
+			alog.Warn().Msg("ari.url is plain http to another host: the ARI password can be read on the way unless the network is private (a VPN, a Docker network)")
+		}
+		go ari.Events(pbxCtx, alog, b.OnARI, func() { b.SyncChannels(pbxCtx, ari) })
 	}
 
+	b.CleanUpLiveKit(ctx)
+
+	// Each room's events are handled in the order they came: the processor calls the handlers one
+	// after another (its default is a goroutine each), and they only queue the work
 	ep := appservice.NewEventProcessor(as)
-	ep.On(event.StateMember, func(ctx context.Context, evt *event.Event) {
+	ep.ExecMode = appservice.Sync
+	q := newQueues(log)
+	bg := context.Background()
+	ep.On(event.StateMember, func(_ context.Context, evt *event.Event) {
 		m := evt.Content.AsMember()
 		if evt.StateKey == nil {
 			return
 		}
-		if m.Membership == event.MembershipLeave || m.Membership == event.MembershipBan {
-			go b.OnUserLeft(context.Background(), evt.RoomID.String(), *evt.StateKey)
-			return
-		}
-		if m.Membership != event.MembershipInvite {
-			return
-		}
-		target := id.UserID(*evt.StateKey)
-		if target == as.BotMXID() {
-			go bot.OnInvite(context.Background(), evt.RoomID.String(), evt.Sender.String())
-			return
-		}
-		if _, ok := DialString(target.Localpart()); ok && target.Homeserver() == cfg.Homeserver.Domain {
-			b.OnInvite(ctx, evt.RoomID.String(), target.String(), evt.Sender.String())
+		room, target := evt.RoomID.String(), id.UserID(*evt.StateKey)
+		switch m.Membership {
+		case event.MembershipLeave, event.MembershipBan:
+			q.add(room, func() { b.OnUserLeft(bg, room, target.String()) })
+		case event.MembershipInvite:
+			if target == as.BotMXID() {
+				q.add(room, func() { bot.OnInvite(bg, room, evt.Sender.String()) })
+			} else if _, ok := DialString(target.Localpart()); ok && target.Homeserver() == cfg.Homeserver.Domain {
+				q.add(room, func() { b.OnInvite(bg, room, target.String(), evt.Sender.String()) })
+			}
 		}
 	})
-	ep.On(event.EventMessage, func(ctx context.Context, evt *event.Event) {
+	ep.On(event.EventMessage, func(_ context.Context, evt *event.Event) {
 		if msg := evt.Content.AsMessage(); msg.MsgType == event.MsgText {
-			go bot.OnMessage(context.Background(), evt.RoomID.String(), evt.Sender.String(), evt.ID.String(), msg.Body)
-			go b.OnMessage(context.Background(), evt.RoomID.String(), evt.Sender.String(), msg.Body) // DTMF in phone rooms
+			room := evt.RoomID.String()
+			q.add(room, func() { bot.OnMessage(bg, room, evt.Sender.String(), evt.ID.String(), msg.Body) })
+			// DTMF in phone rooms: a queue of its own, so that hanging up doesn't wait for the digits
+			q.add("digits "+room, func() { b.OnMessage(bg, room, evt.Sender.String(), msg.Body) })
 		}
 	})
 	if bc != nil {
 		bc.listen(ep)
-		ep.On(event.EventEncrypted, func(ctx context.Context, evt *event.Event) {
+		ep.On(event.EventEncrypted, func(_ context.Context, evt *event.Event) {
 			if !bc.up() || !bot.Accepts(evt.Sender.String(), evt.RoomID.String()) {
 				return
 			}
-			go func() {
-				ctx := context.Background()
-				dec, err := bc.decrypt(ctx, evt)
+			q.add(evt.RoomID.String(), func() {
+				dec, err := bc.decrypt(bg, evt)
 				if err != nil {
 					blog.Warn().Err(err).Str("room", evt.RoomID.String()).Str("user", evt.Sender.String()).Msg("can't decrypt a message to the bot")
-					bot.say(ctx, evt.RoomID.String(), "⚠️ I couldn't decrypt your message. Send it again; if this keeps happening, invite me to a new DM.")
+					bot.say(bg, evt.RoomID.String(), "⚠️ I couldn't decrypt your message. Send it again; if this keeps happening, invite me to a new DM.")
 					return
 				}
 				if msg := dec.Content.AsMessage(); dec.Type == event.EventMessage && msg.MsgType == event.MsgText {
-					bot.OnMessage(ctx, evt.RoomID.String(), evt.Sender.String(), evt.ID.String(), msg.Body)
+					bot.OnMessage(bg, evt.RoomID.String(), evt.Sender.String(), evt.ID.String(), msg.Body)
 				}
-			}()
+			})
 		})
 	}
-	ep.On(callMemberEventType, func(ctx context.Context, evt *event.Event) {
-		b.OnCallMember(ctx, evt.RoomID.String(), evt.Sender.String(), evt.Content.Raw)
+	ep.On(callMemberEventType, func(_ context.Context, evt *event.Event) {
+		room, received := evt.RoomID.String(), time.Now()
+		m := CallMember{StateKey: evt.GetStateKey(), Content: evt.Content.Raw, Timestamp: evt.Timestamp}
+		if evt.Unsigned.Age > 0 { // by the homeserver's clock alone
+			m.Age = time.Duration(evt.Unsigned.Age) * time.Millisecond
+		} else {
+			m.Age = max(0, received.Sub(time.UnixMilli(evt.Timestamp)))
+		}
+		q.add(room, func() {
+			m.Age += time.Since(received)
+			b.OnCallMember(bg, room, evt.Sender.String(), m)
+		})
 	})
-	ep.On(declineEventType, func(ctx context.Context, evt *event.Event) {
+	ep.On(declineEventType, func(_ context.Context, evt *event.Event) {
 		rel, _ := evt.Content.Raw["m.relates_to"].(map[string]any)
 		ref, _ := rel["event_id"].(string)
-		b.OnDecline(evt.RoomID.String(), evt.Sender.String(), ref)
+		room := evt.RoomID.String()
+		q.add(room, func() { b.OnDecline(room, evt.Sender.String(), ref) })
 	})
 	go ep.Start(ctx)
 
 	// Synapse may still be starting when the stack comes up together: keep trying in the background
 	go func() {
+		cleaned := false
 		for {
 			err := as.BotIntent().EnsureRegistered(ctx)
+			if err == nil && !cleaned { // Synapse answers
+				cleaned = true
+				go b.CleanUpMemberships(ctx)
+			}
 			if err == nil {
 				err = as.BotIntent().SetDisplayName(ctx, "SIP bridge bot")
 			}
@@ -218,8 +245,23 @@ func main() {
 	log.Info().Str("listen", cfg.AppService.Listen).Int("users", len(cfg.Users)).Msg("sip-bridge started")
 	go as.Start()
 	<-ctx.Done()
+	// Docker kills a container 10 s after asking it to stop; unregistering takes up to 3 s of that
+	sctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	b.Shutdown(sctx)
+	cancel()
+	stopPBX()
 	as.Stop()
 	<-sipDone // registration mode: the accounts unregistered
+}
+
+// plainRemote: an http URL to another host than this one.
+func plainRemote(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.Hostname() == "localhost" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip == nil || !ip.IsLoopback()
 }
 
 func listenPort(hostport string) uint16 {

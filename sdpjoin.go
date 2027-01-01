@@ -37,11 +37,59 @@ type sdpMedia struct {
 	ptime  string
 	codecs []sdpCodec  // in the offer's order
 	crypto []sdpCrypto // a=crypto, in the offer's order
+	// direction: sendonly, recvonly or inactive ("": both ways)
+	direction string
+}
+
+const dtmfCodec = "TELEPHONE-EVENT/8000"
+
+func (m *sdpMedia) codec(name string) *sdpCodec {
+	for i := range m.codecs {
+		if m.codecs[i].name == name {
+			return &m.codecs[i]
+		}
+	}
+	return nil
+}
+
+// audioCodec is the one a call with this answer uses (an answer usually has only one).
+func (m *sdpMedia) audioCodec() *sdpCodec {
+	for _, want := range preferredCodecs {
+		if c := m.codec(want); c != nil {
+			return c
+		}
+	}
+	for i := range m.codecs {
+		if m.codecs[i].name != dtmfCodec {
+			return &m.codecs[i]
+		}
+	}
+	return nil
+}
+
+// key is the a=crypto line with this suite.
+func (m *sdpMedia) key(suite string) *sdpCrypto {
+	for i := range m.crypto {
+		if m.crypto[i].suite == suite {
+			return &m.crypto[i]
+		}
+	}
+	return nil
 }
 
 // sdpCrypto is an a=crypto line: "<tag> <suite> <key params>[ <session params>]".
 type sdpCrypto struct {
 	tag, suite, params string
+}
+
+// inline is the key itself, without its lifetime and the session parameters ("" for none).
+func (c *sdpCrypto) inline() string {
+	if c == nil {
+		return ""
+	}
+	key, _, _ := strings.Cut(c.params, " ")
+	key, _, _ = strings.Cut(key, "|")
+	return key
 }
 
 type sdpCodec struct {
@@ -76,6 +124,14 @@ func parseOffer(raw []byte) (*sdpMedia, error) {
 		return nil, errors.New("no connection address in the SDP")
 	}
 	rtpmap, fmtp := map[string]string{}, map[string]string{}
+	for _, a := range append(append([]sdp.Attribute{}, s.Attributes...), md.Attributes...) {
+		switch a.Key { // the session's applies unless the media has its own
+		case "sendonly", "recvonly", "inactive":
+			out.direction = a.Key
+		case "sendrecv":
+			out.direction = ""
+		}
+	}
 	for _, a := range md.Attributes {
 		pt, rest, _ := strings.Cut(a.Value, " ")
 		switch a.Key {
@@ -256,4 +312,95 @@ func answerSDP(addr string, port int, proto string, codec sdpCodec, dtmf *sdpCod
 	}
 	b.WriteString("a=sendrecv\r\n")
 	return []byte(b.String())
+}
+
+// Editing SDPs already sent, for re-INVITEs.
+
+func mapSDPLines(sdp []byte, f func(line string) (string, bool)) []byte {
+	var b strings.Builder
+	for l := range strings.Lines(string(sdp)) {
+		if l, keep := f(strings.TrimRight(l, "\r\n")); keep {
+			b.WriteString(l + "\r\n")
+		}
+	}
+	return []byte(b.String())
+}
+
+// moveSDP is the SDP with the audio at another address and port.
+func moveSDP(sdp []byte, addr string, port int) []byte {
+	ip := "IP4"
+	if strings.Contains(addr, ":") {
+		ip = "IP6"
+	}
+	moved := false
+	return mapSDPLines(sdp, func(l string) (string, bool) {
+		f := strings.SplitN(l, " ", 3)
+		switch {
+		case strings.HasPrefix(l, "c="):
+			return "c=IN " + ip + " " + addr, true
+		case strings.HasPrefix(l, "a=rtcp:"): // the old port's
+			return "", false
+		case strings.HasPrefix(l, "m=audio ") && len(f) == 3 && f[1] != "0" && !moved:
+			moved = true
+			return "m=audio " + strconv.Itoa(port) + " " + f[2], true
+		}
+		return l, true
+	})
+}
+
+// withDirection is the SDP with this direction on its audio.
+func withDirection(sdp []byte, direction string) []byte {
+	out := mapSDPLines(sdp, func(l string) (string, bool) {
+		switch l {
+		case "a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive":
+			return "", false
+		}
+		return l, true
+	})
+	// After the audio's own lines: before the next m= line, if there is one
+	lines := strings.SplitAfter(strings.TrimSuffix(string(out), "\r\n"), "\r\n")
+	lines[len(lines)-1] += "\r\n"
+	at, audio := len(lines), false
+	for i, l := range lines {
+		if strings.HasPrefix(l, "m=") {
+			if audio {
+				at = i
+				break
+			}
+			audio = strings.HasPrefix(l, "m=audio ") && !strings.HasPrefix(l, "m=audio 0 ")
+		}
+	}
+	return []byte(strings.Join(lines[:at], "") + "a=" + direction + "\r\n" + strings.Join(lines[at:], ""))
+}
+
+// nextSDP is sdp as the next version of prev: the same session to the side that gets it (o= line,
+// RFC 3264, 8), one version later if anything else changed.
+func nextSDP(prev, sdp []byte) []byte {
+	origin := func(l string) bool { return strings.HasPrefix(l, "o=") }
+	var o string
+	rest := func(sdp []byte) string {
+		return string(mapSDPLines(sdp, func(l string) (string, bool) { return l, !origin(l) }))
+	}
+	for l := range strings.Lines(string(prev)) {
+		if origin(l) {
+			o = strings.TrimRight(l, "\r\n")
+			break
+		}
+	}
+	f := strings.Fields(o)
+	if len(f) < 6 {
+		return sdp
+	}
+	if rest(prev) != rest(sdp) {
+		if v, err := strconv.ParseUint(f[2], 10, 64); err == nil {
+			f[2] = strconv.FormatUint(v+1, 10)
+		}
+	}
+	o = strings.Join(f, " ")
+	return mapSDPLines(sdp, func(l string) (string, bool) {
+		if origin(l) {
+			return o, true
+		}
+		return l, true
+	})
 }

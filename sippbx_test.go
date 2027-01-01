@@ -202,6 +202,14 @@ func waitRegistered(t *testing.T, p *sipPBX) {
 	})
 }
 
+// asked: the bridge has asked LiveKit for a call for user to the number; the header livekit-sip's
+// INVITE for it has then.
+func asked(p *sipPBX, user, number string) sip.Header {
+	r := DialRequest{CallID: newCallID(), User: user, To: number, Pickup: strings.HasPrefix(number, "pickup-")}
+	p.Expect(r)
+	return sip.NewHeader(callIDHeader, r.CallID)
+}
+
 func bridgeURI(p *sipPBX, user string) sip.Uri {
 	return sip.Uri{Scheme: "sip", User: user, Host: "127.0.0.1", Port: p.advPort}
 }
@@ -278,7 +286,7 @@ func testSIPRegisterAndCallIn(t *testing.T, listen string) {
 	}
 
 	// LiveKit's pickup leg arrives
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "pickup-000042"), []byte(lkOffer), sip.NewHeader("Content-Type", "application/sdp"))
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "pickup-000042"), []byte(lkOffer), asked(p, "", "pickup-000042"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,11 +500,9 @@ func TestSIPCallOut(t *testing.T) {
 	p, _ := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
 	waitRegistered(t, p)
 
-	// LiveKit places a call to 5551234 for the Matrix user (0.5: X-Matrix-User); the busy and the
-	// cancelled call below use the older X-Matrix-Extension
-	ext := sip.NewHeader("X-Matrix-User", "@u:k")
+	// LiveKit places a call to 5551234 for the Matrix user
 	// livekit-sip offers SRTP (its trunk's media_encryption ALLOW); over UDP the keys are left out
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOfferSRTP), ext, sip.NewHeader("Content-Type", "application/sdp"))
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOfferSRTP), asked(p, "@u:k", "5551234"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,8 +539,7 @@ func TestSIPCallOut(t *testing.T) {
 	}
 
 	// Busy: the PBX's 486 reaches livekit-sip
-	ext = sip.NewHeader("X-Matrix-Extension", "201")
-	busy, err := lk.dc.Invite(ctx, bridgeURI(p, "486"), []byte(lkOffer), ext, sip.NewHeader("Content-Type", "application/sdp"))
+	busy, err := lk.dc.Invite(ctx, bridgeURI(p, "486"), []byte(lkOffer), asked(p, "@u:k", "486"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +550,7 @@ func TestSIPCallOut(t *testing.T) {
 
 	// LiveKit gives up while the phone rings (the user left): the PBX's call is cancelled
 	cctx, ccancel := context.WithCancel(ctx)
-	ring, err := lk.dc.Invite(cctx, bridgeURI(p, "777"), []byte(lkOffer), ext, sip.NewHeader("Content-Type", "application/sdp"))
+	ring, err := lk.dc.Invite(cctx, bridgeURI(p, "777"), []byte(lkOffer), asked(p, "@u:k", "777"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,13 +564,13 @@ func TestSIPCallOut(t *testing.T) {
 		t.Fatal("the PBX's ringing call wasn't cancelled")
 	}
 
-	// No account for the extension: refused, nothing dialled
-	nobody, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), sip.NewHeader("X-Matrix-Extension", "999"))
+	// No account for the user: refused, nothing dialled
+	nobody, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), asked(p, "@nobody:k", "5551234"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := nobody.WaitAnswer(ctx, sipgo.AnswerOptions{}); err == nil || !strings.Contains(err.Error(), "403") {
-		t.Fatalf("unknown extension: %v, want 403", err)
+		t.Fatalf("user without an account: %v, want 403", err)
 	}
 }
 
@@ -585,7 +590,7 @@ func TestSIPCallOutByeBeforeAck(t *testing.T) {
 	p, _ := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
 	waitRegistered(t, p)
 
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), sip.NewHeader("X-Matrix-User", "@u:k"), sip.NewHeader("Content-Type", "application/sdp"))
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), asked(p, "@u:k", "5551234"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -637,7 +642,7 @@ func TestSIPCallOutPBXHangsUp(t *testing.T) {
 	lk := newPeer(t, ctx, "livekit")
 	p, _ := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
 	waitRegistered(t, p)
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), sip.NewHeader("X-Matrix-Extension", "201"))
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), asked(p, "@u:k", "5551234"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +726,7 @@ func TestSIPLogin(t *testing.T) {
 	}
 
 	// A call out from the login: the PBX's INVITE challenge answered with HA1 too
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), sip.NewHeader("X-Matrix-User", "@v:k"), sip.NewHeader("Content-Type", "application/sdp"))
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), asked(p, "@v:k", "5551234"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,12 +766,11 @@ func TestSIPCallOutEarlyMedia(t *testing.T) {
 	lk := newPeer(t, ctx, "livekit")
 	p, _ := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
 	waitRegistered(t, p)
-	user := sip.NewHeader("X-Matrix-User", "@u:k")
 	sdpHdr := sip.NewHeader("Content-Type", "application/sdp")
 
 	// 183 with SDP: livekit-sip's leg is answered with it at once, before the PBX answers
 	start := time.Now()
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "183"), []byte(lkOffer), user, sdpHdr)
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "183"), []byte(lkOffer), asked(p, "@u:k", "183"), sdpHdr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -795,7 +799,7 @@ func TestSIPCallOutEarlyMedia(t *testing.T) {
 	}
 
 	// Early media, then busy: livekit-sip's answered leg is hung up
-	busy, err := lk.dc.Invite(ctx, bridgeURI(p, "183486"), []byte(lkOffer), user, sdpHdr)
+	busy, err := lk.dc.Invite(ctx, bridgeURI(p, "183486"), []byte(lkOffer), asked(p, "@u:k", "183486"), sdpHdr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -811,7 +815,7 @@ func TestSIPCallOutEarlyMedia(t *testing.T) {
 	}
 
 	// Early media, then livekit-sip hangs up: the PBX's INVITE is cancelled
-	early, err := lk.dc.Invite(ctx, bridgeURI(p, "183777"), []byte(lkOffer), user, sdpHdr)
+	early, err := lk.dc.Invite(ctx, bridgeURI(p, "183777"), []byte(lkOffer), asked(p, "@u:k", "183777"), sdpHdr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,5 +831,256 @@ func TestSIPCallOutEarlyMedia(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the PBX's INVITE wasn't cancelled")
+	}
+}
+
+// A login that fails leaves the user's earlier one alone; one that works takes its place.
+func TestSIPSecondLogin(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg := &fakeRegistrar{}
+	pbx := newPeer(t, ctx, "pbx", func(p *sipPeer) {
+		reg.serve(p, "201", "s3cret")
+		reg.serve(p, "301", "v3ry")
+		reg.serve(p, "302", "l0ng")
+	})
+	p, events := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
+	waitRegistered(t, p)
+	server := "127.0.0.1:" + strconv.Itoa(pbx.port)
+	if _, err := p.Login(ctx, "@v:k", server, "udp", "301", "v3ry"); err != nil {
+		t.Fatal(err)
+	}
+	registrations := func(contact string) (last string, unregistered int) {
+		reg.mu.Lock()
+		defer reg.mu.Unlock()
+		for i, c := range reg.contacts {
+			if strings.Contains(c, contact) {
+				last = reg.expires[i]
+				if last == "0" {
+					unregistered++
+				}
+			}
+		}
+		return last, unregistered
+	}
+	first := loginContact("@v:k", "127.0.0.1", "301")
+	works := func(what, contact string) {
+		t.Helper()
+		if st, ok, _ := p.StatusOf("@v:k"); !ok || !st.Registered {
+			t.Fatalf("%s: status %+v", what, st)
+		}
+		if last, _ := registrations(contact); last != "60" {
+			t.Fatalf("%s: the last REGISTER for it had Expires %q", what, last)
+		}
+		sess, err := pbx.dc.Invite(ctx, bridgeURI(p, contact), []byte(pbxOffer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev := waitEvent(t, events, "StasisStart")
+		if strings.Join(ev.Args, ",") != "in,@v:k" {
+			t.Fatalf("%s: %v", what, ev.Args)
+		}
+		go func() { _ = sess.WaitAnswer(ctx, sipgo.AnswerOptions{}) }()
+		_ = p.Continue(ctx, ev.Channel.ID)
+	}
+	works("first login", first)
+
+	// The same account with a wrong password, and another one
+	for _, username := range []string{"301", "302"} {
+		if _, err := p.Login(ctx, "@v:k", server, "udp", username, "typo"); err == nil {
+			t.Fatal("a wrong password was accepted")
+		}
+		works("after a failed login as "+username, first)
+	}
+	// The same account again: its registration isn't taken away by the old one stopping
+	if _, err := p.Login(ctx, "@v:k", server, "udp", "301", "v3ry"); err != nil {
+		t.Fatal(err)
+	}
+	works("same account again", first)
+	if _, n := registrations(first); n != 0 {
+		t.Fatalf("unregistered %d times", n)
+	}
+	// Another account: the first is unregistered
+	if _, err := p.Login(ctx, "@v:k", server, "udp", "302", "l0ng"); err != nil {
+		t.Fatal(err)
+	}
+	works("another account", loginContact("@v:k", "127.0.0.1", "302"))
+	if last, _ := registrations(first); last != "0" || len(p.accountsOf("@v:k")) != 1 {
+		t.Fatalf("the earlier account is still there (last Expires %s, %d accounts)", last, len(p.accountsOf("@v:k")))
+	}
+}
+
+func status(t *testing.T, ctx context.Context, from *sipPeer, to sip.Uri, headers ...sip.Header) int {
+	t.Helper()
+	sess, err := from.dc.Invite(ctx, to, []byte(lkOffer), append(headers, sip.NewHeader("Content-Type", "application/sdp"))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := dialogResponse(sess.WaitAnswer(ctx, sipgo.AnswerOptions{}))
+	if res == nil {
+		return 200
+	}
+	return res.StatusCode
+}
+
+// Coming from livekit-sip's address isn't enough: the bridge must have asked for that very call.
+func TestSIPInvitesNotAskedFor(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dialled := make(chan *sip.Request, 4)
+	pbx := newPeer(t, ctx, "pbx", func(p *sipPeer) {
+		(&fakeRegistrar{}).serve(p, "201", "s3cret")
+		fakePBXCalls(p, "201", "s3cret", dialled, make(chan struct{}, 1))
+	})
+	lk := newPeer(t, ctx, "livekit")
+	p, events := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
+	waitRegistered(t, p)
+	call := asked(p, "@u:k", "5551234")
+	for name, h := range map[string]sip.Header{
+		"a made-up call":              sip.NewHeader(callIDHeader, "0123456789abcdef"),
+		"an asked call, other number": call,
+	} {
+		if got := status(t, ctx, lk, bridgeURI(p, "900123"), h); got != 403 {
+			t.Errorf("%s: %d, want 403", name, got)
+		}
+	}
+	if got := status(t, ctx, lk, bridgeURI(p, "900123"), sip.NewHeader("X-Matrix-User", "@u:k")); got != 404 {
+		t.Errorf("only a user's name: %d, want 404", got)
+	}
+	if got := status(t, ctx, lk, bridgeURI(p, "pickup-000042")); got != 403 {
+		t.Errorf("a pickup nobody asked for: %d, want 403", got)
+	}
+	select {
+	case r := <-dialled:
+		t.Fatalf("dialled %s", r.Recipient.String())
+	case ev := <-events:
+		t.Fatalf("event %+v", ev)
+	default:
+	}
+	if got := status(t, ctx, lk, bridgeURI(p, "5551234"), call); got != 200 {
+		t.Fatalf("the call asked for: %d", got)
+	}
+	if got := status(t, ctx, lk, bridgeURI(p, "5551234"), call); got != 403 {
+		t.Fatalf("the same once more: %d, want 403", got)
+	}
+	// An account called from an address that isn't its server looks like one that doesn't exist
+	for _, a := range p.accountsOf("@u:k") {
+		a.mu.Lock()
+		a.ips = map[string]bool{"192.0.2.1": true}
+		a.mu.Unlock()
+	}
+	known, unknown := status(t, ctx, pbx, bridgeURI(p, "201")), status(t, ctx, pbx, bridgeURI(p, "999"))
+	if known != 404 || unknown != 404 {
+		t.Fatalf("known account %d, unknown %d", known, unknown)
+	}
+}
+
+func TestTrunkFrom(t *testing.T) {
+	n, err := parseNetworks([]string{"192.0.2.7", "10.1.0.0/16", "2001:db8::/32"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &sipPBX{trunk: n}
+	for src, want := range map[string]bool{"192.0.2.7": true, "::ffff:192.0.2.7": true, "192.0.2.8": false, "10.1.200.3": true, "10.2.0.1": false, "2001:db8::5": true, "": false} {
+		if got := p.fromTrunk(src); got != want {
+			t.Errorf("%q: %v, want %v", src, got, want)
+		}
+	}
+	for _, bad := range []string{"livekit-sip", "192.0.2.7:5060", "10.0.0.0/99", ""} {
+		if _, err := parseNetworks([]string{bad}); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// Calls LiveKit doesn't hang up are hung up by the bridge, on both sides; a PBX that challenges
+// the BYE gets its answer.
+func TestSIPBridgeHangsUp(t *testing.T) {
+	old := hangUpAfter
+	hangUpAfter = 100 * time.Millisecond
+	t.Cleanup(func() { hangUpAfter = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dialled, cancelled, byes := make(chan *sip.Request, 4), make(chan struct{}, 1), make(chan bool, 4)
+	pbx := newPeer(t, ctx, "pbx", func(p *sipPeer) {
+		(&fakeRegistrar{}).serve(p, "201", "s3cret")
+		fakePBXCalls(p, "201", "s3cret", dialled, cancelled)
+		chal := &digest.Challenge{Realm: "pbx", Nonce: "bye", Algorithm: "MD5"}
+		p.srv.OnBye(func(req *sip.Request, tx sip.ServerTransaction) {
+			if req.GetHeader("Authorization") == nil {
+				res := sip.NewResponseFromRequest(req, 401, "Unauthorized", nil)
+				res.AppendHeader(sip.NewHeader("WWW-Authenticate", chal.String()))
+				_ = tx.Respond(res)
+				return
+			}
+			creds, err := digest.ParseCredentials(req.GetHeader("Authorization").Value())
+			want, _ := digest.Digest(chal, digest.Options{Method: "BYE", URI: creds.URI, Username: "201", Password: "s3cret"})
+			byes <- err == nil && want != nil && creds.Response == want.Response
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
+		})
+	})
+	lk := newPeer(t, ctx, "livekit")
+	p, _ := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
+	waitRegistered(t, p)
+
+	answered := func() string {
+		h := asked(p, "@u:k", "5551234")
+		out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), h, sip.NewHeader("Content-Type", "application/sdp"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := out.WaitAnswer(ctx, sipgo.AnswerOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		_ = out.Ack(ctx)
+		return h.Value()
+	}
+	hungUp := func(what string) {
+		t.Helper()
+		select {
+		case ok := <-byes:
+			if !ok {
+				t.Fatalf("%s: the BYE's credentials are wrong", what)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the PBX got no BYE", what)
+		}
+		select {
+		case <-lk.byes:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: livekit-sip got no BYE", what)
+		}
+	}
+	p.EndCallOut("another call") // nothing to do
+	p.EndCallOut(answered())
+	hungUp("EndCallOut")
+
+	answered()
+	ringing := make(chan int, 1)
+	h := asked(p, "@u:k", "777") // rings until cancelled
+	go func() { ringing <- status(t, ctx, lk, bridgeURI(p, "777"), h) }()
+	for range 3 {
+		<-dialled
+	}
+	time.Sleep(50 * time.Millisecond)
+	actx, acancel := context.WithTimeout(ctx, 5*time.Second)
+	defer acancel()
+	p.HangUpAll(actx)
+	if actx.Err() != nil {
+		t.Fatal("HangUpAll didn't finish")
+	}
+	hungUp("HangUpAll")
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ringing call wasn't cancelled")
+	}
+	if got := <-ringing; got != 480 {
+		t.Fatalf("livekit-sip's ringing call got %d, want 480", got)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.calling)+len(p.outs)+len(p.expected) != 0 {
+		t.Fatalf("left over: %v %v %v", p.calling, p.outs, p.expected)
 	}
 }

@@ -41,7 +41,12 @@ func (b *Bridge) OnARI(ev ARIEvent) {
 	case "StasisStart":
 		switch {
 		case len(ev.Args) == 2 && ev.Args[0] == "in":
-			go b.incoming(ch, ev.Args[1], ev.Channel.Caller.Number, ev.Channel.Caller.Name)
+			// Known from here on, before anything slow: a hang-up during the setup is then noticed
+			c := &call{id: newCallID(), state: ringing, inbound: true, channel: ch, cancel: func() {}}
+			b.mu.Lock()
+			b.channels[ch] = c
+			b.mu.Unlock()
+			go b.incoming(c, ev.Args[1], ev.Channel.Caller.Number, ev.Channel.Caller.Name)
 		case len(ev.Args) == 2 && ev.Args[0] == "pickup":
 			go b.pickup(ch, ev.Args[1])
 		default:
@@ -54,9 +59,18 @@ func (b *Bridge) OnARI(ev ARIEvent) {
 }
 
 // incoming: a call in for ext, an extension (ARI mode) or the Matrix user itself (registration
-// mode, where accounts belong to users).
-func (b *Bridge) incoming(ch, ext, number, name string) {
-	ctx := context.Background()
+// mode, where accounts belong to users). c holds only its channel yet.
+func (b *Bridge) incoming(c *call, ext, number, name string) {
+	ctx, ch := context.Background(), c.channel
+	back := func() { // to the dialplan, unless the caller is gone
+		b.mu.Lock()
+		gone := c.gone
+		b.forgetChannelsLocked(c)
+		b.mu.Unlock()
+		if !gone {
+			_ = b.pbx.Continue(ctx, ch)
+		}
+	}
 	log := b.log.With().Str("channel", ch).Str("ext", ext).Str("from", number).Logger()
 	user, ok := ext, strings.HasPrefix(ext, "@")
 	if !ok {
@@ -64,7 +78,7 @@ func (b *Bridge) incoming(ch, ext, number, name string) {
 	}
 	if !ok {
 		log.Warn().Msg("call in for an extension no Matrix user has: back to the dialplan")
-		_ = b.pbx.Continue(ctx, ch)
+		back()
 		return
 	}
 	if err := b.pbx.Ring(ctx, ch); err != nil {
@@ -85,7 +99,7 @@ func (b *Bridge) incoming(ch, ext, number, name string) {
 	room, created, err := b.phoneRoom(ctx, ghost, user, displayName(lp, dial))
 	if err != nil {
 		log.Err(err).Msg("no phone room for the call: back to the dialplan")
-		_ = b.pbx.Continue(ctx, ch)
+		back()
 		return
 	}
 	if created {
@@ -94,27 +108,36 @@ func (b *Bridge) incoming(ch, ext, number, name string) {
 	log = log.With().Str("room", room).Str("user", user).Logger()
 
 	ring := time.Duration(b.cfg.LiveKit.RingSeconds) * time.Second
-	c := &call{room: room, ghost: ghost, user: user, dial: who, state: ringing, inbound: true, channel: ch}
-	timer := time.AfterFunc(ring, func() { b.missed(c, "no answer") })
-	c.cancel = func() { timer.Stop() }
 	b.mu.Lock()
-	if b.calls[room] != nil {
+	why := ""
+	switch {
+	case c.gone:
+		why = "they hung up"
+	case b.closing:
+		why = "the bridge is restarting"
+	case b.calls[room] != nil:
+		why = "you were in a call"
+	}
+	if why != "" {
 		b.mu.Unlock()
-		timer.Stop()
-		log.Info().Msg("the room has a call already: busy, back to the dialplan")
-		_ = b.pbx.Continue(ctx, ch)
-		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Missed call from %s (you were in a call).", who))
+		log.Info().Str("why", why).Msg("not ringing: back to the dialplan")
+		back()
+		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Missed call from %s (%s).", who, why))
 		return
 	}
+	c.room, c.ghost, c.user, c.dial = room, ghost, user, who
+	timer := time.AfterFunc(ring, func() { b.missed(c, "no answer") })
+	c.cancel = func() { timer.Stop() }
 	b.calls[room] = c
-	b.channels[ch] = c
 	b.mu.Unlock()
 
-	member, err := b.mx.SetMembership(ctx, ghost, room,
-		MembershipContent(room, ghost, ghostDevice, b.cfg.LiveKit.ServiceURL, membershipExpiresMS))
+	member, ok, err := b.publish(c)
 	if err != nil {
 		log.Err(err).Msg("publishing the ghost's membership failed")
 		b.missed(c, "the bridge couldn't ring you")
+		return
+	}
+	if !ok || !b.current(c) { // it ended meanwhile (and took the membership down)
 		return
 	}
 	notif, err := b.mx.Notify(ctx, ghost, room, user, member, ring)
@@ -165,9 +188,7 @@ func (b *Bridge) missed(c *call, why string) {
 			_ = b.pbx.Hangup(ctx, c.channel)
 		}
 	}
-	if _, err := b.mx.SetMembership(ctx, c.ghost, c.room, map[string]any{}); err != nil {
-		b.log.Err(err).Str("room", c.room).Msg("clearing the ghost's membership failed")
-	}
+	b.unpublish(c)
 	_ = b.mx.Notice(ctx, c.ghost, c.room, fmt.Sprintf("Missed call from %s (%s).", c.dial, why))
 	b.log.Info().Str("room", c.room).Str("why", why).Msg("call in missed")
 }
@@ -189,8 +210,8 @@ func (b *Bridge) answer(c *call) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), pickupRing+10*time.Second)
 		defer cancel()
-		err := b.lk.Dial(ctx, DialRequest{Room: LiveKitRoom(c.room), Identity: Identity(c.ghost, ghostDevice),
-			Name: c.dial, To: b.cfg.PickupPrefix() + c.pickupID, Ring: pickupRing, Pickup: true})
+		err := b.place(ctx, DialRequest{Room: LiveKitRoom(c.room), Identity: Identity(c.ghost, ghostDevice),
+			Name: c.dial, To: b.cfg.PickupPrefix() + c.pickupID, Ring: pickupRing, Pickup: true, CallID: c.id})
 		if err != nil {
 			b.log.Err(err).Str("room", c.room).Msg("LiveKit's leg to the pickup number failed")
 			b.end(c, "the bridge couldn't connect it")
@@ -223,7 +244,8 @@ func (b *Bridge) pickup(ch, id string) {
 	br, err := b.pbx.Bridge(ctx, c.channel, ch)
 	b.mu.Lock()
 	c.bridge = br
-	if err == nil && b.calls[c.room] == c {
+	up := err == nil && b.calls[c.room] == c
+	if up {
 		c.state, c.started = connected, b.now()
 	}
 	b.mu.Unlock()
@@ -232,7 +254,12 @@ func (b *Bridge) pickup(ch, id string) {
 		b.end(c, "the bridge couldn't connect it")
 		return
 	}
+	if !up { // ended meanwhile: the bridge it didn't know of yet goes too
+		_ = b.pbx.DestroyBridge(ctx, br)
+		return
+	}
 	b.log.Info().Str("room", c.room).Str("from", c.dial).Msg("connected")
+	go b.watch(c)
 }
 
 // channelGone: a channel left Stasis (hung up, or handed back). For the caller's channel or
@@ -240,11 +267,16 @@ func (b *Bridge) pickup(ch, id string) {
 func (b *Bridge) channelGone(ch string) {
 	b.mu.Lock()
 	c := b.channels[ch]
-	b.mu.Unlock()
 	if c == nil {
+		b.mu.Unlock()
 		return
 	}
-	b.mu.Lock()
+	if c.room == "" { // still being set up: incoming finds out before it rings
+		c.gone = true
+		delete(b.channels, ch)
+		b.mu.Unlock()
+		return
+	}
 	state := c.state
 	if ch == c.channel {
 		c.channel = "" // gone: nothing to hang up

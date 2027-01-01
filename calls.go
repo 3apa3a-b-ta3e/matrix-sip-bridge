@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,6 +28,8 @@ type Matrix interface {
 	Membership(ctx context.Context, ghost, room, user string) (string, error)
 	CreatePhoneRoom(ctx context.Context, ghost, user string) (string, error)
 	SetMembership(ctx context.Context, ghost, room string, content map[string]any) (string, error)
+	// InCall: the ghost's call membership in the room is an active one
+	InCall(ctx context.Context, ghost, room string) (bool, error)
 	Notify(ctx context.Context, ghost, room, user, membershipEvent string, lifetime time.Duration) (string, error)
 	EnsureGhost(ctx context.Context, ghost, name string) error
 	Notice(ctx context.Context, ghost, room, text string) error
@@ -37,13 +41,29 @@ type DialRequest struct {
 	Ring                                time.Duration
 	Pickup                              bool   // LiveKit's leg of a call in: the pickup trunk
 	User                                string // the Matrix user: registration mode's account (X-Matrix-User)
+	// CallID is the call's secret, one-time name (X-Matrix-Call): registration mode takes an INVITE
+	// from livekit-sip only with the one it expects
+	CallID    string
+	MaxLength time.Duration // LiveKit ends the call after this long (0: its own limit)
 }
 
 // LiveKit is what the bridge asks of LiveKit.
 type LiveKit interface {
 	Dial(ctx context.Context, req DialRequest) error // returns once answered, or with why not
-	Present(ctx context.Context, room, identity string) (bool, error)
+	// Present: whether identity (the phone) is in the room, and whether anyone else is
+	Present(ctx context.Context, room, identity string) (phone, others bool, err error)
 	Remove(ctx context.Context, room, identity string) error
+	// ActiveRooms are the names of the rooms that exist now
+	ActiveRooms(ctx context.Context) (map[string]bool, error)
+}
+
+// callOuts is a PBX side that takes LiveKit's INVITEs itself (registration mode).
+type callOuts interface {
+	// Expect lets livekit-sip place this one call; Forget ends that
+	Expect(req DialRequest)
+	Forget(callID string)
+	// EndCallOut hangs up a call out on the PBX, if LiveKit's own hang-up doesn't do it soon
+	EndCallOut(callID string)
 }
 
 type callState int
@@ -56,6 +76,7 @@ const (
 )
 
 type call struct {
+	id                      string // DialRequest.CallID
 	room, ghost, user, dial string
 	state                   callState
 	started                 time.Time
@@ -65,6 +86,22 @@ type call struct {
 	inbound                   bool
 	channel, pickupCh, bridge string // Asterisk's channels (the caller's, LiveKit's leg) and bridge
 	pickupID, notification    string
+	gone                      bool // the caller hung up before the call was set up
+}
+
+// newCallID is unguessable: with it, an INVITE is known to come from this bridge's own request.
+func newCallID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b) // never fails (crypto/rand)
+	return hex.EncodeToString(b)
+}
+
+// ghostMember is the ghost's call membership in one room. Its lock puts the membership's changes
+// in order: a call that ended while its membership was being published takes it down afterwards,
+// and doesn't take down the next call's.
+type ghostMember struct {
+	mu    sync.Mutex
+	owner *call // whose call the published membership is for (nil: none published)
 }
 
 type Bridge struct {
@@ -75,6 +112,9 @@ type Bridge struct {
 	log       zerolog.Logger
 	now       func() time.Time
 	pollEvery time.Duration
+	// aloneFor: a call whose user has been missing from LiveKit's room this long is hung up;
+	// phoneGrace: how long the phone may be missing from it at the start of a call in
+	aloneFor, phoneGrace time.Duration
 
 	pbx PBX // nil: calls out only
 	// hasLogin says whether a user has an account through the bot (registration mode); nil: none
@@ -85,12 +125,18 @@ type Bridge struct {
 	channels   map[string]*call // calls in, by Asterisk channel (both legs)
 	pickups    map[string]*call // calls in being answered, by pickup number
 	nextPickup int
+	members    map[string]*ghostMember    // by Matrix room
+	joined     map[string]map[string]bool // users' devices in the call (state keys), by Matrix room
+	recent     map[string][]time.Time     // when each user's calls out of the last hour started
+	closing    bool                       // shutting down: no new calls
 }
 
 func NewBridge(cfg *Config, mx Matrix, lk LiveKit, rooms *Rooms, log zerolog.Logger) *Bridge {
 	return &Bridge{cfg: cfg, mx: mx, lk: lk, rooms: rooms, log: log, now: time.Now,
-		pollEvery: 3 * time.Second, calls: map[string]*call{}, channels: map[string]*call{},
-		pickups: map[string]*call{}, nextPickup: int(time.Now().UnixNano() % 1000000)}
+		pollEvery: 3 * time.Second, aloneFor: time.Minute, phoneGrace: 15 * time.Second,
+		calls: map[string]*call{}, channels: map[string]*call{},
+		pickups: map[string]*call{}, nextPickup: int(time.Now().UnixNano() % 1000000),
+		members: map[string]*ghostMember{}, joined: map[string]map[string]bool{}, recent: map[string][]time.Time{}}
 }
 
 func localpart(userID string) string {
@@ -171,8 +217,8 @@ func (b *Bridge) CallTo(ctx context.Context, user, number string) string {
 	if !ok {
 		return b.notSetUp()
 	}
-	if IsExternal(dial) && !u.Outside {
-		return extensionsOnly(dial)
+	if why := b.cfg.refusal(u, dial); why != "" {
+		return why
 	}
 	ghost := "@" + lp + ":" + b.cfg.Homeserver.Domain
 	room, created, err := b.phoneRoom(ctx, ghost, user, displayName(lp, dial))
@@ -206,63 +252,123 @@ func extensionsOnly(dial string) string {
 }
 
 // OnUserLeft: someone left or was removed from a room (an m.room.member event). If it is a phone
-// room and its user, the room is forgotten and the ghost leaves it too: the next call between them
-// gets a new room, with an invitation (ringing in a room the user isn't in would reach nobody).
+// room and its user, a call there ends, the room is forgotten and the ghost leaves it too: the next
+// call between them gets a new room, with an invitation (ringing in a room the user isn't in would
+// reach nobody).
 func (b *Bridge) OnUserLeft(ctx context.Context, room, user string) {
 	pr, ok := b.rooms.Get(room)
 	if !ok || pr.User != user {
 		return
+	}
+	b.mu.Lock()
+	delete(b.joined, room)
+	c := b.calls[room]
+	isRinging := c != nil && c.state == ringing
+	b.mu.Unlock()
+	switch {
+	case isRinging:
+		b.missed(c, "you left the room")
+	case c != nil:
+		b.end(c, "you left the room")
 	}
 	_ = b.rooms.Delete(room)
 	_ = b.mx.Leave(ctx, pr.Ghost, room)
 	b.log.Info().Str("room", room).Str("user", user).Str("ghost", pr.Ghost).Msg("the user left the phone room: forgotten")
 }
 
+// staleJoin: a join older than this isn't a wish to call now (events the homeserver kept while the
+// bridge was down).
+const staleJoin = time.Minute
+
 // OnCallMember: a call membership changed in a room. The owner joining the call dials the number,
 // or answers a call in that is ringing; the owner leaving hangs up.
-func (b *Bridge) OnCallMember(ctx context.Context, room, sender string, content map[string]any) {
+//
+// Only joining dials: clients send an active membership again while they stay in the call (to
+// extend its expiry, or because their camera went on), and after the phone hung up the user is
+// usually still sitting in it.
+func (b *Bridge) OnCallMember(ctx context.Context, room, sender string, m CallMember) {
 	pr, ok := b.rooms.Get(room)
 	if !ok || sender == pr.Ghost || sender != pr.User {
 		return
 	}
-	active := IsActiveMembership(content)
+	active := IsActiveMembership(m.Content)
+	if active && m.expired() {
+		return
+	}
 	b.mu.Lock()
+	was := b.joined[room][m.StateKey]
+	if !active {
+		delete(b.joined[room], m.StateKey)
+	} else {
+		if b.joined[room] == nil {
+			b.joined[room] = map[string]bool{}
+		}
+		b.joined[room][m.StateKey] = true
+	}
 	c := b.calls[room]
+	state, inbound := dialing, false
+	if c != nil {
+		state, inbound = c.state, c.inbound
+	}
 	b.mu.Unlock()
+	log := b.log.With().Str("room", room).Str("user", sender).Logger()
 	switch {
+	case active && c == nil && m.Age > staleJoin:
+		log.Info().Dur("age", m.Age).Msg("the user joined the call a while ago: not dialling")
+	case active && c == nil && (was || m.refresh()):
+		log.Info().Msg("the user is still in an earlier call: not dialling")
+		dial, _ := DialString(localpart(pr.Ghost))
+		_ = b.mx.Notice(ctx, pr.Ghost, room, fmt.Sprintf("Not calling %s again: you're still in the earlier call here. To call, leave it and start a new one.", dial))
 	case active && c == nil:
 		b.start(room, pr)
-	case active && c.inbound && c.state == ringing:
+	case active && inbound && state == ringing:
 		b.answer(c)
-	case !active && c != nil && !(c.inbound && c.state == ringing):
+	case !active && c != nil && !(inbound && state == ringing):
 		b.end(c, "you hung up")
 	}
 }
 
 func (b *Bridge) start(room string, pr PhoneRoom) {
 	ctx := context.Background()
-	dial, _ := DialString(localpart(pr.Ghost))
+	dial, ok := DialString(localpart(pr.Ghost))
+	if !ok { // the anonymous caller's room: there is no number to call
+		_ = b.mx.Notice(ctx, pr.Ghost, room, "There's no number to call here.")
+		return
+	}
 	u, ok := b.caller(pr.User)
 	if !ok {
 		_ = b.mx.Notice(ctx, pr.Ghost, room, b.notSetUp())
 		return
 	}
-	if IsExternal(dial) && !u.Outside {
-		_ = b.mx.Notice(ctx, pr.Ghost, room, extensionsOnly(dial))
+	log := b.log.With().Str("room", room).Str("user", pr.User).Str("dial", dial).Logger()
+	if why := b.cfg.refusal(u, dial); why != "" {
+		log.Info().Msg("a call that isn't allowed: refused")
+		_ = b.mx.Notice(ctx, pr.Ghost, room, why)
 		return
 	}
 	ring := time.Duration(b.cfg.LiveKit.RingSeconds) * time.Second
 	dctx, cancel := context.WithTimeout(context.Background(), ring+15*time.Second)
-	c := &call{room: room, ghost: pr.Ghost, user: pr.User, dial: dial, state: dialing, cancel: cancel}
+	c := &call{id: newCallID(), room: room, ghost: pr.Ghost, user: pr.User, dial: dial, state: dialing, cancel: cancel}
 	b.mu.Lock()
 	if b.calls[room] != nil {
 		b.mu.Unlock()
 		cancel()
 		return
 	}
+	why := "the bridge is restarting; try again in a minute"
+	if !b.closing {
+		why = b.overLimitLocked(pr.User)
+	}
+	if why != "" {
+		b.mu.Unlock()
+		cancel()
+		log.Warn().Str("why", why).Msg("call out refused")
+		_ = b.mx.Notice(ctx, pr.Ghost, room, fmt.Sprintf("Not calling %s: %s.", dial, why))
+		return
+	}
 	b.calls[room] = c
 	b.mu.Unlock()
-	b.log.Info().Str("room", room).Str("dial", dial).Str("ext", u.Extension).Msg("dialling")
+	log.Info().Str("ext", u.Extension).Msg("dialling")
 	go b.dial(dctx, c, u, ring)
 }
 
@@ -278,10 +384,23 @@ func (b *Bridge) caller(user string) (UserConfig, bool) {
 	return UserConfig{}, false
 }
 
+// place has LiveKit place a call; registration mode's side takes LiveKit's INVITE for it only
+// while this runs.
+func (b *Bridge) place(ctx context.Context, req DialRequest) error {
+	req.MaxLength = b.cfg.Limits.callLength()
+	if co, ok := b.pbx.(callOuts); ok {
+		co.Expect(req)
+		defer co.Forget(req.CallID)
+	} else {
+		req.CallID = "" // the PBX has no use for it
+	}
+	return b.lk.Dial(ctx, req)
+}
+
 func (b *Bridge) dial(ctx context.Context, c *call, u UserConfig, ring time.Duration) {
 	identity := Identity(c.ghost, ghostDevice)
-	err := b.lk.Dial(ctx, DialRequest{Room: LiveKitRoom(c.room), Identity: identity, Name: c.dial,
-		To: c.dial, Extension: u.Extension, User: c.user, Ring: ring})
+	err := b.place(ctx, DialRequest{Room: LiveKitRoom(c.room), Identity: identity, Name: c.dial,
+		To: c.dial, Extension: u.Extension, User: c.user, Ring: ring, CallID: c.id})
 	b.mu.Lock()
 	if b.calls[c.room] != c { // hung up meanwhile
 		b.mu.Unlock()
@@ -298,32 +417,119 @@ func (b *Bridge) dial(ctx context.Context, c *call, u UserConfig, ring time.Dura
 	}
 	c.state, c.started = connected, b.now()
 	b.mu.Unlock()
-	if _, err := b.mx.SetMembership(context.Background(), c.ghost, c.room,
-		MembershipContent(c.room, c.ghost, ghostDevice, b.cfg.LiveKit.ServiceURL, membershipExpiresMS)); err != nil {
+	if _, ok, err := b.publish(c); err != nil {
 		b.log.Err(err).Str("room", c.room).Msg("publishing the ghost's membership failed")
+	} else if !ok { // hung up just now
+		return
 	}
 	b.log.Info().Str("room", c.room).Str("dial", c.dial).Msg("connected")
 	go b.watch(c)
 }
 
-// watch notices the phone hanging up (its participant leaves LiveKit's room).
+func (b *Bridge) member(room string) *ghostMember {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.members[room]
+	if m == nil {
+		m = &ghostMember{}
+		b.members[room] = m
+	}
+	return m
+}
+
+// current: c is still its room's call.
+func (b *Bridge) current(c *call) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls[c.room] == c
+}
+
+// membershipTimeout bounds one change of a membership: the next one waits for it.
+const membershipTimeout = 30 * time.Second
+
+// publish makes the ghost a member of the call, unless c has ended (ok false).
+func (b *Bridge) publish(c *call) (eventID string, ok bool, err error) {
+	m := b.member(c.room)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !b.current(c) {
+		return "", false, nil
+	}
+	m.owner = c // also if it fails: it may have arrived all the same
+	ctx, cancel := context.WithTimeout(context.Background(), membershipTimeout)
+	defer cancel()
+	eventID, err = b.mx.SetMembership(ctx, c.ghost, c.room,
+		MembershipContent(c.room, c.ghost, ghostDevice, b.cfg.LiveKit.ServiceURL, membershipExpiresMS))
+	return eventID, err == nil, err
+}
+
+// unpublish clears the ghost's membership if it is c's.
+func (b *Bridge) unpublish(c *call) {
+	m := b.member(c.room)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.owner != c {
+		return
+	}
+	m.owner = nil
+	ctx, cancel := context.WithTimeout(context.Background(), membershipTimeout)
+	defer cancel()
+	if _, err := b.mx.SetMembership(ctx, c.ghost, c.room, map[string]any{}); err != nil {
+		b.log.Err(err).Str("room", c.room).Msg("clearing the ghost's membership failed")
+	}
+}
+
+// watch notices what nobody tells the bridge: the phone hanging up (its participant leaves
+// LiveKit's room), the user's client being gone without having left the call (it crashed or lost
+// its network), and a call that LiveKit should have ended for its length.
 func (b *Bridge) watch(c *call) {
+	b.mu.Lock()
+	started := c.started
+	b.mu.Unlock()
+	length := b.cfg.Limits.callLength()
+	var phoneGone, alone time.Time // since when; zero: not
 	t := time.NewTicker(b.pollEvery)
 	defer t.Stop()
 	for range t.C {
-		b.mu.Lock()
-		cur := b.calls[c.room]
-		b.mu.Unlock()
-		if cur != c {
+		if !b.current(c) {
 			return
 		}
-		ok, err := b.lk.Present(context.Background(), LiveKitRoom(c.room), Identity(c.ghost, ghostDevice))
+		tooLong := length > 0 && b.now().Sub(started) >= length
+		if tooLong && b.now().Sub(started) >= length+time.Minute {
+			b.end(c, "the longest a call may last was reached")
+			return
+		}
+		phone, others, err := b.lk.Present(context.Background(), LiveKitRoom(c.room), Identity(c.ghost, ghostDevice))
 		if err != nil {
 			b.log.Warn().Err(err).Str("room", c.room).Msg("can't tell whether the phone is still there")
 			continue
 		}
-		if !ok {
+		now := b.now()
+		switch {
+		case phone:
+			phoneGone = time.Time{}
+		case tooLong:
+			b.end(c, "the longest a call may last was reached")
+			return
+		case !c.inbound:
 			b.end(c, "they hung up")
+			return
+		case phoneGone.IsZero(): // a call in: its hang-up is the PBX's to report, and comes first
+			phoneGone = now
+		case now.Sub(phoneGone) >= b.phoneGrace:
+			b.end(c, "the connection to the phone was lost")
+			return
+		}
+		switch {
+		case others:
+			alone = time.Time{}
+		case alone.IsZero():
+			alone = now
+		case now.Sub(alone) >= b.aloneFor:
+			b.mu.Lock()
+			delete(b.joined, c.room) // gone without leaving: joining again is a new call
+			b.mu.Unlock()
+			b.end(c, "your connection to the call was lost")
 			return
 		}
 	}
@@ -345,11 +551,10 @@ func (b *Bridge) end(c *call, why string) {
 		b.hangupLegs(ctx, c)
 	}
 	_ = b.lk.Remove(ctx, LiveKitRoom(c.room), Identity(c.ghost, ghostDevice))
-	if state == connected || c.inbound {
-		if _, err := b.mx.SetMembership(ctx, c.ghost, c.room, map[string]any{}); err != nil {
-			b.log.Err(err).Str("room", c.room).Msg("clearing the ghost's membership failed")
-		}
+	if co, ok := b.pbx.(callOuts); ok && !c.inbound {
+		go co.EndCallOut(c.id)
 	}
+	b.unpublish(c)
 	if state == connected {
 		d := b.now().Sub(started).Round(time.Second)
 		_ = b.mx.Notice(ctx, c.ghost, c.room, fmt.Sprintf("Call with %s ended after %d:%02d (%s).", c.dial, int(d.Minutes()), int(d.Seconds())%60, why))

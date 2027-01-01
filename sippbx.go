@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/sipgo"
@@ -41,13 +43,17 @@ type sipPBX struct {
 	emit    func(ARIEvent)
 	advHost string
 	advPort int
-	trunk   map[string]bool // livekit-sip's addresses
-	every   time.Duration   // keepalive interval
+	trunk   []netip.Prefix // livekit-sip's addresses
+	every   time.Duration  // keepalive interval
 
 	mu       sync.Mutex
-	legs     map[string]*sipLeg     // by channel ID (the dialog's ID)
-	outs     map[string]*outCall    // calls out, by both legs' dialog IDs
-	accounts map[string]*sipAccount // by contact user: what the PBX calls back
+	legs     map[string]*sipLeg           // by channel ID (the dialog's ID)
+	outs     map[string]*outCall          // calls out, by both legs' dialog IDs
+	calling  map[*outCall]bool            // all calls out, answered or not
+	expected map[string]DialRequest       // calls the bridge asked LiveKit for, by CallID, until their INVITE comes
+	acks     map[string]chan *sip.Request // re-INVITEs waiting for their ACK (ackKey)
+	accounts map[string]*sipAccount       // by contact user: what the PBX calls back
+	trials   map[string]*sipAccount       // logins being tried, by Matrix user (siplogin.go)
 	resolve  func(ctx context.Context, host string) ([]string, error)
 	runCtx   context.Context // set by Run once the listeners are up; accounts run under it
 	allowed  []string        // servers_allowed: checked again whenever a login's server is looked up
@@ -64,6 +70,9 @@ type sipLeg struct {
 	offer    []byte
 	secure   bool          // the PBX's call in came over TLS: its SDP (and SRTP keys) was encrypted
 	answered bool          // a 2xx is being or was sent
+	pickup   bool          // livekit-sip's leg, not the PBX's
+	account  *sipAccount   // the PBX's leg: the account called
+	media    *media        // once joined: both legs, for requests within them
 	final    chan struct{} // closed once a final response went out
 	once     sync.Once
 }
@@ -78,6 +87,8 @@ type sipAccount struct {
 	host      string
 	port      int
 	fromLogin bool // made through the bot (else from the config)
+	// replaced: another account took over its contact, so it doesn't unregister when it stops
+	replaced atomic.Bool
 
 	cancel context.CancelFunc // stops its loops: it unregisters
 	done   chan struct{}      // closed when its registration loop has ended
@@ -149,13 +160,16 @@ func newSIPPBX(cfg *Config, log zerolog.Logger) (*sipPBX, error) {
 		return nil, err
 	}
 	p := &sipPBX{cfg: cfg, log: log, ua: ua, srv: srv, cli: cli, advHost: advHost, advPort: advPort,
-		trunk: map[string]bool{}, every: keepaliveEvery, onStatus: func(string, bool, string) {}, allowed: cfg.ServersAllowed, legs: map[string]*sipLeg{}, outs: map[string]*outCall{}, accounts: map[string]*sipAccount{},
+		every: keepaliveEvery, onStatus: func(string, bool, string) {}, allowed: cfg.ServersAllowed,
+		legs: map[string]*sipLeg{}, outs: map[string]*outCall{}, calling: map[*outCall]bool{},
+		expected: map[string]DialRequest{}, acks: map[string]chan *sip.Request{},
+		accounts: map[string]*sipAccount{}, trials: map[string]*sipAccount{},
 		resolve: net.DefaultResolver.LookupHost}
 	p.dua = &sipgo.DialogUA{Client: cli, ContactHDR: sip.ContactHeader{
 		Address: sip.Uri{Scheme: "sip", User: "matrix-sip-bridge", Host: advHost, Port: advPort}}}
 	p.dcTCP = sipgo.NewDialogClientCache(cli, p.dua.ContactHDR)
-	for _, a := range cfg.SIP.TrunkFrom {
-		p.trunk[a] = true
+	if p.trunk, err = parseNetworks(cfg.SIP.TrunkFrom); err != nil {
+		return nil, fmt.Errorf("sip.trunk_from: %w", err)
 	}
 	for user, u := range cfg.Users {
 		if u.Register == nil {
@@ -172,6 +186,7 @@ func newSIPPBX(cfg *Config, log zerolog.Logger) (*sipPBX, error) {
 	srv.OnInvite(p.guard("INVITE", p.onInvite))
 	srv.OnAck(p.guard("ACK", p.onAck))
 	srv.OnBye(p.guard("BYE", p.onBye))
+	srv.OnUpdate(p.guard("UPDATE", p.onReoffer))
 	ok := func(req *sip.Request, tx sip.ServerTransaction) {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
 	}
@@ -348,6 +363,8 @@ func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
 		}
 		wait := backoff
 		switch {
+		case ctx.Err() != nil && a.replaced.Load():
+			return
 		case ctx.Err() != nil:
 			uctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_, _ = p.register(uctx, a, callID, tag, &cseq, 0)
@@ -583,32 +600,63 @@ func (p *sipPBX) guard(what string, h func(*sip.Request, sip.ServerTransaction))
 	}
 }
 
+// fromTrunk: an address livekit-sip's INVITEs may come from.
+func (p *sipPBX) fromTrunk(src string) bool {
+	ip, err := netip.ParseAddr(src)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap().WithZone("")
+	for _, n := range p.trunk {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
+	if inDialog(req) {
+		p.onReoffer(req, tx)
+		return
+	}
 	src, user := sourceIP(req), req.Recipient.User
 	var args []string
-	secure := false
-	switch {
-	case strings.HasPrefix(user, p.cfg.SIP.PickupPrefix) && p.trunk[src]:
-		args = []string{"pickup", strings.TrimPrefix(user, p.cfg.SIP.PickupPrefix)}
-	case p.trunk[src] && isCallOut(req): // a call out (sipout.go)
-		p.callOut(req, tx)
-		return
-	default:
-		p.mu.Lock()
-		a := p.accounts[user]
-		p.mu.Unlock()
-		if a == nil {
-			_ = tx.Respond(sip.NewResponseFromRequest(req, 404, "Not Found", nil))
-			return
-		}
-		a.mu.Lock()
-		allowed := a.ips[src]
-		a.mu.Unlock()
-		if !allowed {
-			p.log.Warn().Str("from", src).Str("account", user).Msg("INVITE for an account from an address that isn't its server: refused")
+	var account *sipAccount
+	secure, pickup := false, false
+	if p.fromTrunk(src) && (req.GetHeader(callIDHeader) != nil || strings.HasPrefix(user, p.cfg.SIP.PickupPrefix)) {
+		// livekit-sip's: only a call this bridge has just asked LiveKit for, whoever else can send
+		// from that address
+		r, ok := p.takeExpected(req)
+		if !ok {
+			p.log.Warn().Str("from", src).Str("to", user).Msg("INVITE for a call the bridge didn't ask LiveKit for: refused")
 			_ = tx.Respond(sip.NewResponseFromRequest(req, 403, "Forbidden", nil))
 			return
 		}
+		if !r.Pickup { // a call out (sipout.go)
+			p.callOut(req, tx, r)
+			return
+		}
+		pickup = true
+		args = []string{"pickup", strings.TrimPrefix(user, p.cfg.SIP.PickupPrefix)}
+	} else {
+		p.mu.Lock()
+		a := p.accounts[user]
+		p.mu.Unlock()
+		allowed := false
+		if a != nil {
+			a.mu.Lock()
+			allowed = a.ips[src]
+			a.mu.Unlock()
+		}
+		if !allowed { // the same answer either way: it doesn't tell which accounts exist
+			if a != nil {
+				p.log.Warn().Str("from", src).Str("account", user).Msg("INVITE for an account from an address that isn't its server: refused")
+			}
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 404, "Not Found", nil))
+			return
+		}
+		account = a
 		args = []string{"in", a.user}
 		secure = a.transport == "tls" && strings.EqualFold(req.Transport(), "TLS")
 	}
@@ -617,7 +665,7 @@ func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 400, err.Error(), nil))
 		return
 	}
-	leg := &sipLeg{id: d.ID, d: d, offer: req.Body(), secure: secure, final: make(chan struct{})}
+	leg := &sipLeg{id: d.ID, d: d, offer: req.Body(), secure: secure, pickup: pickup, account: account, final: make(chan struct{})}
 	p.mu.Lock()
 	p.legs[leg.id] = leg
 	p.mu.Unlock()
@@ -659,7 +707,7 @@ func (p *sipPBX) legOf(req *sip.Request) *sipLeg {
 }
 
 func (p *sipPBX) onAck(req *sip.Request, tx sip.ServerTransaction) {
-	if p.outByeOrAck(req, tx) {
+	if p.takeACK(req) || p.outByeOrAck(req, tx) {
 		return
 	}
 	if leg := p.legOf(req); leg != nil {
@@ -685,6 +733,10 @@ func (p *sipPBX) gone(leg *sipLeg) {
 	if p.forget(leg.id) == nil {
 		return
 	}
+	p.ended(leg)
+}
+
+func (p *sipPBX) ended(leg *sipLeg) {
 	leg.finish()
 	var ev ARIEvent
 	ev.Type = "StasisEnd"
@@ -731,7 +783,7 @@ func (p *sipPBX) Hangup(ctx context.Context, ch string) error {
 		return err
 	}
 	p.mu.Lock()
-	answered := leg.answered
+	answered, m := leg.answered, leg.media
 	p.mu.Unlock()
 	if !answered {
 		return p.reject(ch, 480, "Temporarily Unavailable")
@@ -739,7 +791,13 @@ func (p *sipPBX) Hangup(ctx context.Context, ch string) error {
 	p.forget(ch)
 	bctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return leg.d.Bye(bctx)
+	switch {
+	case m == nil:
+		return leg.d.Bye(bctx)
+	case leg.pickup:
+		return m.lk.bye(bctx)
+	}
+	return m.pbx.bye(bctx)
 }
 
 func (p *sipPBX) reject(ch string, code int, reason string) error {
@@ -771,8 +829,16 @@ func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
 		return "", err
 	}
 	p.log.Info().Bool("srtp", joinedSRTP(toA)).Msg("call in joined")
+	m := newMedia(p.serverSide("PBX", a.d, a.account, toA, a.offer), p.serverSide("livekit-sip", b.d, nil, toB, b.offer), toA, p.log,
+		func() { // both legs, and the call logic hears of it
+			for _, leg := range []*sipLeg{a, b} {
+				_ = p.Hangup(context.Background(), leg.id)
+				p.ended(leg)
+			}
+		})
 	p.mu.Lock()
 	a.answered, b.answered = true, true
+	a.media, b.media = m, m
 	p.mu.Unlock()
 	errs := make([]error, 2)
 	var wg sync.WaitGroup
