@@ -53,6 +53,8 @@ func ask(t *testing.T, d inCall, to sip.Uri, method sip.RequestMethod, sdp, ackS
 	}
 	if method == sip.INVITE && res.IsSuccess() {
 		ack := sip.NewRequest(sip.ACK, to)
+		// The re-INVITE's number (RFC 3261, 13.2.2.4): sipgo would take the first INVITE's
+		ack.AppendHeader(&sip.CSeqHeader{SeqNo: req.CSeq().SeqNo, MethodName: sip.ACK})
 		if ackSDP != "" {
 			ack.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
 			ack.SetBody([]byte(ackSDP))
