@@ -76,6 +76,21 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
   **When upgrading:** the address in `appservice.listen` is used now (before, only its port was): if
   it is `127.0.0.1`, or a name, the homeserver has to reach the bridge there. A wrong value or a port
   that is taken stops the bridge.
+- **0.13.0** (not field-tested yet; tried on the same bench):
+  - ghosts and the bot decline invitations from strangers instead of joining (README, "Who can reach the
+    phone numbers");
+  - the config is checked as a whole, with `-check-config` to do only that;
+  - SRV records and several addresses per server, `sip.calls_from` (REGISTRATION.md, "The server");
+  - the caller's number from P-Asserted-Identity and Remote-Party-ID, privacy respected
+    (REGISTRATION.md, "The caller's number"), and `number_rules` (README);
+  - a call that ends leaves Element at once, also when LiveKit or the PBX is slow to answer;
+  - readiness, a `HEALTHCHECK`, metrics, an arm64 image, `-version`;
+  - staticcheck, govulncheck and Dependabot; `golang.org/x/net` and `github.com/gobwas/ws` updated for
+    known vulnerabilities; tests of the whole bridge over HTTP.
+
+  **When upgrading:** options the bridge doesn't know and values that make no sense now stop it: check
+  the config with `-check-config` first. An account whose server is a name without a port now follows
+  its SRV records, if there are any; give the port to go on as before.
 
 ## Code map
 
@@ -88,11 +103,14 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
 | `livekit.go` | LiveKit: dial (with the X-Matrix-* headers), presence, removal |
 | `ari.go` | ARI mode: Asterisk's REST + websocket |
 | `sippbx.go` | registration mode: listener, accounts, REGISTER/keepalive, calls in, the pickup leg |
+| `sipserver.go` | registration mode: where a server is (SRV, failover), where calls in are taken from |
+| `callerid.go` | the caller's number and name, `number_rules` |
 | `sipout.go` | registration mode: calls out (B2BUA towards the PBX) |
 | `sdpjoin.go` | the SDP join for calls in, SRTP keys (both directions) |
 | `reinvite.go` | registration mode: changes during a call (re-INVITE, UPDATE), requests in a dialog |
 | `cleanup.go` | ending calls at stop, clearing leftovers at start, catching up after a lost ARI connection |
 | `dialrules.go` | what may be dialled, limits |
+| `health.go`, `metrics.go` | readiness and the image's health check, numbers for Prometheus |
 | `queue.go` | Matrix events in order, one queue per room |
 | `dtmf.go` | DTMF: digits typed in a phone room during a call, sent as SIP INFO |
 | `sipcred.go`, `siplogin.go`, `siptls.go` | digest (password or HA1), logins at runtime, TLS config |
@@ -102,13 +120,16 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
 
 Tests run everything against fakes: fake Matrix and LiveKit for the call logic, and real SIP on
 loopback (a fake PBX with digest auth, a fake livekit-sip; UDP, TCP, TLS with a test CA) for
-registration mode.
+registration mode. `main_test.go` runs the whole bridge against a homeserver and a LiveKit that speak
+HTTP.
 
 ## Build, test, release
 
 - **Always `-tags goolm`** (mautrix's pure-Go olm; the image is built without cgo):
   `GOFLAGS=-tags=goolm go test -race ./...`. The Dockerfile and CI set it.
-- CI (`ci.yml`): gofmt, vet, `go test -race`. `image.yml` builds on every PR and pushes
+- CI (`ci.yml`): gofmt, vet, staticcheck, `go test -race`. `vulnerabilities.yml`: govulncheck every week
+  and when the dependencies change (where vuln.go.dev isn't reachable:
+  `govulncheck -db https://storage.googleapis.com/go-vulndb ./...`). `image.yml` builds on every PR and pushes
   `ghcr.io/<owner>/matrix-sip-bridge:<VERSION>` from `main` once per version.
 - **Release:** bump `ARG VERSION` in the Dockerfile, merge, wait for the image workflow on `main`.
 - Merge only when the PR's own checks pass (if a timing test fails, look before

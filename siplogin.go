@@ -66,7 +66,7 @@ func (p *sipPBX) Login(ctx context.Context, user, server, transport, username, p
 	}
 	first := make(chan error, 1) // its loop clears a.first once it has answered
 	a := &sipAccount{user: user, contact: loginContact(user, host, username), username: username,
-		transport: transport, host: host, port: port, fromLogin: true,
+		transport: transport, host: host, port: port, srv: wantsSRV(server), fromLogin: true,
 		cred: SIPCred{Username: username, Password: password}, first: first}
 	p.mu.Lock()
 	if p.trials[user] != nil {
@@ -138,7 +138,7 @@ func (p *sipPBX) Restore(user, server, transport string, cred SIPCred) error {
 		return err
 	}
 	return p.addAccount(&sipAccount{user: user, contact: loginContact(user, host, cred.Username), username: cred.Username,
-		transport: transport, host: host, port: port, fromLogin: true, cred: cred})
+		transport: transport, host: host, port: port, srv: wantsSRV(server), fromLogin: true, cred: cred})
 }
 
 // Logout unregisters the user's login; false if they had none.

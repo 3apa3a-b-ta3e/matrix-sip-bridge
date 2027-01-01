@@ -9,12 +9,14 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-
+	"strings"
 	"syscall"
 	"time"
 
@@ -27,16 +29,48 @@ import (
 
 func main() {
 	cfgPath := flag.String("config", "/config/config.yaml", "config file")
+	healthcheck := flag.Bool("healthcheck", false, "ask the bridge running with this config file whether it is ready, and exit: 0 if it is")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	check := flag.Bool("check-config", false, "check the config file and exit: 1 if anything in it is wrong; secrets missing in the environment are only mentioned")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("sip-bridge", version)
+		return
+	}
 	log := zerolog.New(os.Stdout).With().Timestamp().Logger()
 
 	cfg, err := LoadConfig(*cfgPath)
-	if err != nil {
+	if *check {
+		os.Exit(reportConfig(os.Stdout, *cfgPath, err))
+	}
+	var wrong *ConfigError
+	if errors.As(err, &wrong) {
+		log.Fatal().Strs("problems", append(wrong.Problems, wrong.Missing...)).Str("file", *cfgPath).Msg("config")
+	} else if err != nil {
 		log.Fatal().Err(err).Msg("config")
 	}
+	if *healthcheck {
+		if err := askReady(cfg.AppService.Listen); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		return
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg, log); err != nil {
+		log.Fatal().Err(err).Msg("sip-bridge stopped")
+	}
+}
+
+// version is set when the image is built (Dockerfile).
+var version = "dev"
+
+// run is the bridge, until ctx ends (nil) or something it can't do without fails.
+func run(ctx context.Context, cfg *Config, log zerolog.Logger) error {
 	reg, err := appservice.LoadRegistration(cfg.AppService.Registration)
 	if err != nil {
-		log.Fatal().Err(err).Msg("registration")
+		return fmt.Errorf("registration: %w", err)
 	}
 	as, err := appservice.CreateFull(appservice.CreateOpts{
 		Registration:     reg,
@@ -44,13 +78,11 @@ func main() {
 		HomeserverURL:    cfg.Homeserver.URL,
 	})
 	if err != nil {
-		log.Fatal().Err(err).Msg("appservice")
+		return fmt.Errorf("appservice: %w", err)
 	}
 	as.Log = log.With().Str("component", "appservice").Logger()
 	as.QueryHandler = queryHandler{as: as}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	// The connection to the PBX outlives ctx: the calls are ended over it first
 	pbxCtx, stopPBX := context.WithCancel(context.Background())
 	defer stopPBX()
@@ -63,7 +95,7 @@ func main() {
 			break
 		}
 		if attempt == 24 || ctx.Err() != nil {
-			log.Fatal().Err(err).Msg("livekit")
+			return fmt.Errorf("livekit: %w", err)
 		}
 		log.Warn().Err(err).Int("attempt", attempt).Msg("LiveKit not answering yet; retrying in 5 s")
 		select {
@@ -73,7 +105,7 @@ func main() {
 	}
 	rooms, err := LoadRooms(cfg.StatePath)
 	if err != nil {
-		log.Fatal().Err(err).Msg("state")
+		return fmt.Errorf("state: %w", err)
 	}
 	if rooms.Damaged != nil {
 		log.Error().Err(rooms.Damaged).Msg("the phone rooms' file is damaged: using its backup, which may lack the last change")
@@ -90,7 +122,7 @@ func main() {
 		blog.Warn().Msg("SIPBRIDGE_CREDENTIALS_KEY set, but logins need pbx.mode: register; they are off")
 	default:
 		if logins, err = LoadLogins(cfg.LoginsPath, cfg.credentialsKey); err != nil {
-			log.Fatal().Err(err).Msg("logins")
+			return fmt.Errorf("logins: %w", err)
 		}
 		if logins.Damaged != nil {
 			blog.Error().Err(logins.Damaged).Msg("the logins' file is damaged: using its backup, which may lack the last change")
@@ -104,7 +136,7 @@ func main() {
 		blog.Warn().Msg("bot_encryption is on, but logins are off: no encryption")
 	default:
 		if bc, err = openBotCrypto(ctx, as, cfg.CryptoPath, cfg.credentialsKey, log.With().Str("component", "crypto").Logger()); err != nil {
-			log.Fatal().Err(err).Msg("bot encryption")
+			return fmt.Errorf("bot encryption: %w", err)
 		}
 	}
 	bot := NewBot(as.BotMXID().String(), cfg, botMX{asMatrix: asMatrix{as: as}, c: bc}, nil, logins, blog)
@@ -114,9 +146,20 @@ func main() {
 	}
 	// Before anything is registered at a PBX: without this port the bridge would hear nothing from
 	// Matrix. Events wait until their processor runs
-	failed, stopListening, err := listen(as, cfg.AppService.Listen)
+	h := &health{homeserver: answers(strings.TrimRight(cfg.Homeserver.URL, "/") + "/_matrix/client/versions"), livekit: lk.Ping}
+	failed, stopListening, err := listen(h.handle(as.Router), as.Middleware, cfg.AppService.Listen)
 	if err != nil {
-		log.Fatal().Err(err).Str("listen", cfg.AppService.Listen).Msg("can't listen for the homeserver")
+		return fmt.Errorf("can't listen for the homeserver on %s: %w", cfg.AppService.Listen, err)
+	}
+	defer stopListening()
+	if cfg.Metrics.Listen != "" {
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", b.metrics.handler())
+		_, stopMetrics, err := listen(mux, nil, cfg.Metrics.Listen)
+		if err != nil {
+			return fmt.Errorf("can't listen for metrics on %s: %w", cfg.Metrics.Listen, err)
+		}
+		defer stopMetrics()
 	}
 	sipDone := make(chan struct{})
 	close(sipDone)
@@ -125,13 +168,14 @@ func main() {
 		slog := log.With().Str("component", "sip").Logger()
 		sp, err := newSIPPBX(cfg, slog)
 		if err != nil {
-			log.Fatal().Err(err).Msg("sip")
+			return fmt.Errorf("sip: %w", err)
 		}
 		sp.emit = b.OnARI
 		b.pbx = sp
+		b.metrics.registrations = sp.Status
 		b.hasLogin = sp.HasLogin
 		bot.acc = sp
-		sp.onStatus = bot.RegistrationChanged
+		sp.onStatus, sp.onRefused = bot.RegistrationChanged, bot.CallRefused
 		bot.RestoreLogins() // registered once Run is up
 		if logins != nil {
 			blog.Info().Int("logins", len(logins.Users())).Strs("logins_allowed", cfg.LoginsAllowed).Strs("servers_allowed", cfg.ServersAllowed).Msg("logins through the bot are on")
@@ -255,6 +299,7 @@ func main() {
 			}
 			if err == nil {
 				blog.Info().Str("bot", as.BotMXID().String()).Bool("encryption", bc != nil).Msg("bot user ready")
+				h.watch(ctx, log)
 				return
 			}
 			blog.Warn().Err(err).Msg("registering the bot user failed; retrying in 30 s")
@@ -265,13 +310,13 @@ func main() {
 			}
 		}
 	}()
-	log.Info().Str("listen", cfg.AppService.Listen).Int("users", len(cfg.Users)).Msg("sip-bridge started")
-	broken := false
+	log.Info().Str("version", version).Str("listen", cfg.AppService.Listen).Int("users", len(cfg.Users)).Msg("sip-bridge started")
+	var broken error
 	select {
 	case <-ctx.Done():
 	case err := <-failed:
 		log.Error().Err(err).Msg("the listener for the homeserver failed: stopping")
-		broken = true
+		broken = fmt.Errorf("the listener for the homeserver failed: %w", err)
 	}
 	// Docker kills a container 10 s after asking it to stop; unregistering takes up to 3 s of that
 	sctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -280,9 +325,31 @@ func main() {
 	stopPBX()
 	stopListening()
 	<-sipDone // registration mode: the accounts unregistered
-	if broken {
-		os.Exit(1)
+	return broken
+}
+
+// reportConfig is -check-config: it says what LoadConfig found, and returns the exit code.
+func reportConfig(w io.Writer, path string, err error) int {
+	var wrong *ConfigError
+	switch {
+	case err == nil:
+		_, _ = fmt.Fprintf(w, "%s: fine\n", path)
+		return 0
+	case !errors.As(err, &wrong):
+		_, _ = fmt.Fprintln(w, err)
+		return 1
 	}
+	for _, p := range wrong.Problems {
+		_, _ = fmt.Fprintf(w, "%s: %s\n", path, p)
+	}
+	for _, m := range wrong.Missing {
+		_, _ = fmt.Fprintf(w, "not checked: %s\n", m)
+	}
+	if len(wrong.Problems) > 0 {
+		return 1
+	}
+	_, _ = fmt.Fprintf(w, "%s: fine\n", path)
+	return 0
 }
 
 // plainRemote: an http URL to another host than this one.
@@ -295,14 +362,14 @@ func plainRemote(raw string) bool {
 	return ip == nil || !ip.IsLoopback()
 }
 
-// listen opens the port that Synapse sends events to. It serves it until stop is called, or sends on
-// failed why it can't any more.
-func listen(as *appservice.AppService, addr string) (failed <-chan error, stop func(), err error) {
+// listen opens a port (the one that Synapse sends events to, and that for metrics). It serves it until
+// stop is called, or sends on failed why it can't any more.
+func listen(h http.Handler, middleware []exhttp.Middleware, addr string) (failed <-chan error, stop func(), err error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, nil, err
 	}
-	srv := &http.Server{Handler: exhttp.ApplyMiddleware(as.Router, as.Middleware...), Protocols: &http.Protocols{}}
+	srv := &http.Server{Handler: exhttp.ApplyMiddleware(h, middleware...), ReadHeaderTimeout: 30 * time.Second, Protocols: &http.Protocols{}}
 	srv.Protocols.SetHTTP1(true)
 	srv.Protocols.SetUnencryptedHTTP2(true)
 	ch := make(chan error, 1)

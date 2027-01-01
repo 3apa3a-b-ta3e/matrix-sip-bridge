@@ -120,3 +120,57 @@ func TestPlainRemote(t *testing.T) {
 		}
 	}
 }
+
+// The requests to Asterisk, and what becomes of its refusals.
+func TestARIRequests(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		_ = r.ParseForm()
+		got = append(got, r.Method+" "+r.URL.EscapedPath()+" "+r.Form.Encode())
+		switch {
+		case r.URL.Path == "/ari/asterisk/info":
+			_, _ = w.Write([]byte(`{"system":{"version":"20.9.3"}}`))
+		case r.URL.Path == "/ari/bridges":
+			_, _ = w.Write([]byte(`{"id":"br/1"}`))
+		case strings.HasPrefix(r.URL.Path, "/ari/channels/gone"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Channel not found"}`))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+	cfg := &Config{ariPassword: "ari-s3cret"}
+	cfg.ARI.URL, cfg.ARI.User, cfg.ARI.App = srv.URL, "sip-bridge", "sip-bridge"
+	a, ctx := newARI(cfg), context.Background()
+	if v, err := a.Info(ctx); err != nil || v != "20.9.3" {
+		t.Errorf("version %q, %v", v, err)
+	}
+	for name, f := range map[string]func(context.Context, string) error{"ring": a.Ring, "answer": a.Answer, "continue": a.Continue, "hang up": a.Hangup} {
+		if err := f(ctx, "PJSIP/201-0001"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := f(ctx, "gone"); err == nil || !strings.Contains(err.Error(), "Channel not found") || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s, no such channel: %v", name, err)
+		}
+	}
+	if id, err := a.Bridge(ctx, "a", "b"); err != nil || id != "br/1" {
+		t.Errorf("bridge %q, %v", id, err)
+	}
+	if err := a.DestroyBridge(ctx, "br/1"); err != nil {
+		t.Error(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	all := strings.Join(got, "\n")
+	for _, want := range []string{"GET /ari/asterisk/info only=system", "POST /ari/channels/PJSIP%2F201-0001/ring", "POST /ari/channels/PJSIP%2F201-0001/answer",
+		"POST /ari/channels/PJSIP%2F201-0001/continue", "DELETE /ari/channels/PJSIP%2F201-0001", "POST /ari/bridges type=mixing",
+		"POST /ari/bridges/br%2F1/addChannel channel=a%2Cb", "DELETE /ari/bridges/br%2F1"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("no %s in:\n%s", want, all)
+		}
+	}
+}

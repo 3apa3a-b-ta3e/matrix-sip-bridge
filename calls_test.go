@@ -36,6 +36,10 @@ func (f *fakeMatrix) has(prefix string) bool {
 }
 func (f *fakeMatrix) Join(_ context.Context, g, r string) error  { f.add("join " + r); return nil }
 func (f *fakeMatrix) Leave(_ context.Context, g, r string) error { f.add("leave " + r); return nil }
+func (f *fakeMatrix) Decline(_ context.Context, g, r, why string) error {
+	f.add("decline " + r + " " + why)
+	return nil
+}
 func (f *fakeMatrix) Encrypted(_ context.Context, g, r string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -92,6 +96,7 @@ type fakeLiveKit struct {
 	rooms   map[string]bool
 	dialled []DialRequest
 	removed []string
+	slow    chan struct{} // Remove answers when it is closed
 }
 
 func (f *fakeLiveKit) Dial(ctx context.Context, req DialRequest) error {
@@ -125,7 +130,11 @@ func (f *fakeLiveKit) Remove(_ context.Context, room, id string) error {
 	f.mu.Lock()
 	f.removed = append(f.removed, id)
 	f.present = false
+	slow := f.slow
 	f.mu.Unlock()
+	if slow != nil {
+		<-slow
+	}
 	return nil
 }
 
@@ -204,6 +213,30 @@ func TestUserHangsUp(t *testing.T) {
 	}
 }
 
+// LiveKit may take seconds to answer about a phone that is leaving just now: the call is over in
+// Element all the same, and the room's next event waits for it.
+func TestEndsWhileLiveKitIsSlow(t *testing.T) {
+	b, mx, lk := newTestBridge(t)
+	ctx := context.Background()
+	b.OnInvite(ctx, "!r:k", "@sip_102:k", "@u:k")
+	b.OnCallMember(ctx, "!r:k", "@u:k", joined)
+	lk.answer <- nil
+	eventually(t, "membership", func() bool { return mx.has("membership set !r:k") })
+	slow, over := make(chan struct{}), make(chan struct{})
+	lk.mu.Lock()
+	lk.slow = slow
+	lk.mu.Unlock()
+	go func() { b.OnCallMember(ctx, "!r:k", "@u:k", left); close(over) }()
+	eventually(t, "the end", func() bool { return mx.has("membership clear !r:k") && mx.has("notice !r:k Call with 102 ended") })
+	select {
+	case <-over:
+		t.Error("didn't wait for LiveKit: the next call's phone could be removed instead")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(slow)
+	<-over
+}
+
 func TestNoAnswerAndCancel(t *testing.T) {
 	b, mx, lk := newTestBridge(t)
 	ctx := context.Background()
@@ -227,11 +260,11 @@ func TestRefusals(t *testing.T) {
 	ctx := context.Background()
 	b.OnInvite(ctx, "!a:k", "@sip_74951234567:k", "@u:k") // @u may not call outside
 	b.OnCallMember(ctx, "!a:k", "@u:k", joined)
-	b.OnInvite(ctx, "!b:k", "@sip_102:k", "@stranger:k") // not in the users table
+	b.OnInvite(ctx, "!b:k", "@sip_102:k", "@stranger:k") // not in the users table: not even joined
 	b.OnCallMember(ctx, "!b:k", "@stranger:k", joined)
 	b.OnCallMember(ctx, "!b:k", "@someone-else:k", joined) // not the room's user: ignored
 	b.OnCallMember(ctx, "!unknown:k", "@u:k", joined)      // not a phone room: ignored
-	if !mx.has("notice !a:k You may call office extensions only") || !mx.has("notice !b:k You're not set up") {
+	if !mx.has("notice !a:k You may call office extensions only") || !mx.has("decline !b:k You're not set up") || mx.has("join !b:k") || mx.has("notice !b:k") {
 		t.Fatalf("log %v", mx.log)
 	}
 	time.Sleep(20 * time.Millisecond)

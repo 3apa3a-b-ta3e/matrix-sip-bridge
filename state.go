@@ -51,6 +51,19 @@ func (r *Rooms) Find(ghost, user string) (string, bool) {
 	return "", false
 }
 
+// Count is how many phone rooms a user has.
+func (r *Rooms) Count(user string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, p := range r.m {
+		if p.User == user {
+			n++
+		}
+	}
+	return n
+}
+
 // All is a copy of the phone rooms.
 func (r *Rooms) All() map[string]PhoneRoom {
 	r.mu.Lock()
