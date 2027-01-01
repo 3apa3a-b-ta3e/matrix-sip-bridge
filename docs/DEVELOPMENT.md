@@ -45,7 +45,10 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
   lk-jwt-service 0.10 derives it (`m.call#room`). With 0.9.0 of the bridge and 0.10 of
   lk-jwt-service every call failed: "update room failed: not found". **Needs lk-jwt-service 0.10+.**
 
-- **Not released yet, not field-tested** (tests against fakes only):
+- **0.11.0** (not field-tested yet; tried on a test bench with Synapse 1.165, LiveKit 1.13, livekit-sip
+  1.28 and Asterisk 20, over TLS with SRTP: calls both ways with audio, busy, early media, DTMF,
+  hang-ups at many moments of the setup, stopping and killing the bridge during a call, Asterisk's
+  session timer, upgrading from 0.10.0 with its files):
   - a membership Element publishes again after the phone hung up doesn't redial;
   - hang-ups at any moment of a call's setup end it on both sides, calls nobody is in end after a
     minute, calls end when the bridge stops, leftovers are cleaned up at start;
