@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -207,11 +208,11 @@ func TestListen(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := l.Addr().String()
-	if _, _, err := listen(as, addr); err == nil {
+	if _, _, err := listen(as.Router, as.Middleware, addr); err == nil {
 		t.Fatal("the port is taken, and no error")
 	}
 	_ = l.Close()
-	failed, stop, err := listen(as, addr)
+	failed, stop, err := listen(as.Router, as.Middleware, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,4 +250,36 @@ func loadTestConfigBase(t *testing.T, config string) (*Config, error) {
 		t.Fatal(err)
 	}
 	return LoadConfig(path)
+}
+
+// A ghost joins only rooms of users who may call, or may log in to; anyone else's invitation is
+// declined without joining, whatever server they are on.
+func TestInvitesOnlyFromUsers(t *testing.T) {
+	b, mx, _ := newTestBridge(t)
+	ctx := context.Background()
+	b.cfg.LoginsAllowed, b.cfg.credentialsKey = []string{"*:k"}, "key"
+
+	b.OnInvite(ctx, "!1:k", "@sip_102:k", "@other:k") // ARI mode: there are no logins
+	if !mx.has("decline !1:k") || mx.has("join !1:k") {
+		t.Fatalf("ari mode: %v", mx.log)
+	}
+	logins := map[string]bool{"@in:elsewhere": true}
+	b.hasLogin = func(u string) bool { return logins[u] }
+	b.OnInvite(ctx, "!2:k", "@sip_102:k", "@other:k") // may log in
+	b.OnInvite(ctx, "!3:k", "@sip_102:k", "@in:elsewhere")
+	b.OnInvite(ctx, "!4:k", "@sip_102:k", "@out:elsewhere")
+	b.OnInvite(ctx, "!5:k", "@sip_102:k", "@u:k") // in the config
+	for room, joins := range map[string]bool{"!2:k": true, "!3:k": true, "!4:k": false, "!5:k": true} {
+		if _, stored := b.rooms.Get(room); mx.has("join "+room) != joins || mx.has("decline "+room) == joins || stored != joins {
+			t.Errorf("%s: joined %v, want %v: %v", room, mx.has("join "+room), joins, mx.log)
+		}
+	}
+
+	for i := range maxPhoneRooms {
+		b.rooms.m[fmt.Sprintf("!many%d:k", i)] = PhoneRoom{Ghost: "@sip_102:k", User: "@u:k"}
+	}
+	b.OnInvite(ctx, "!6:k", "@sip_103:k", "@u:k")
+	if !mx.has("decline !6:k You have 1000 phone rooms") {
+		t.Fatalf("no limit: %v", mx.log[len(mx.log)-2:])
+	}
 }

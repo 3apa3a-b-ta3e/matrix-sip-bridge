@@ -57,9 +57,10 @@ func (c *lkClient) Dial(ctx context.Context, r DialRequest) error {
 		ParticipantIdentity: r.Identity,
 		ParticipantName:     r.Name,
 		Headers:             dialHeaders(r),
-		PlayDialtone:        true,
-		WaitUntilAnswered:   true,
-		RingingTimeout:      durationpb.New(r.Ring),
+		//lint:ignore SA1019 older versions of LiveKit don't know its successor, and newer ones take both
+		PlayDialtone:      true,
+		WaitUntilAnswered: true,
+		RingingTimeout:    durationpb.New(r.Ring),
 	}
 	if r.MaxLength > 0 {
 		req.MaxCallDuration = durationpb.New(r.MaxLength)
@@ -147,6 +148,12 @@ func (c *lkClient) ActiveRooms(ctx context.Context) (map[string]bool, error) {
 		out[r.GetName()] = true
 	}
 	return out, nil
+}
+
+// Ping: LiveKit answers.
+func (c *lkClient) Ping(ctx context.Context) error {
+	_, err := c.rooms.ListRooms(ctx, &livekit.ListRoomsRequest{Names: []string{"-"}})
+	return err
 }
 
 func (c *lkClient) Remove(ctx context.Context, room, identity string) error {

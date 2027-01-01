@@ -22,6 +22,8 @@ const membershipExpiresMS = 4 * 3600 * 1000
 type Matrix interface {
 	Join(ctx context.Context, ghost, room string) error
 	Leave(ctx context.Context, ghost, room string) error
+	// Decline turns an invitation down without ever joining; clients show the reason
+	Decline(ctx context.Context, ghost, room, reason string) error
 	Encrypted(ctx context.Context, ghost, room string) (bool, error)
 	// Membership is user's membership in room as the ghost sees it: join, invite, leave, ban, or
 	// "" (never a member)
@@ -80,7 +82,7 @@ type call struct {
 	id                      string // DialRequest.CallID
 	room, ghost, user, dial string
 	state                   callState
-	started                 time.Time
+	placed, started         time.Time // dialled or rung; answered
 	cancel                  context.CancelFunc
 	// devices are the user's devices that joined this call (state keys): it ends when the last one
 	// leaves. One that was in an earlier call and hasn't left that doesn't count.
@@ -120,7 +122,8 @@ type Bridge struct {
 	// phoneGrace: how long the phone may be missing from it at the start of a call in
 	aloneFor, phoneGrace time.Duration
 
-	pbx PBX // nil: calls out only
+	pbx     PBX // nil: calls out only
+	metrics *metrics
 	// hasLogin says whether a user has an account through the bot (registration mode); nil: none
 	hasLogin func(user string) bool
 
@@ -137,12 +140,18 @@ type Bridge struct {
 }
 
 func NewBridge(cfg *Config, mx Matrix, lk LiveKit, rooms *Rooms, log zerolog.Logger) *Bridge {
-	return &Bridge{cfg: cfg, mx: mx, lk: lk, rooms: rooms, log: log, now: time.Now,
+	b := &Bridge{cfg: cfg, mx: mx, lk: lk, rooms: rooms, log: log, now: time.Now,
 		pollEvery: 3 * time.Second, aloneFor: time.Minute, phoneGrace: 15 * time.Second,
 		calls: map[string]*call{}, channels: map[string]*call{},
 		pickups: map[string]*call{}, nextPickup: int(time.Now().UnixNano() % 1000000),
 		members: map[string]*ghostMember{}, joined: map[string]map[string]bool{}, recent: map[string][]time.Time{},
 		ended: map[string]time.Time{}}
+	b.metrics = newMetrics(func() int {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return len(b.calls)
+	})
+	return b
 }
 
 // saveRoom and forgetRoom keep the phone rooms. If the file can't be written, the bridge goes on with
@@ -181,6 +190,21 @@ func (b *Bridge) OnInvite(ctx context.Context, room, ghost, inviter string) {
 	if !ok {
 		return
 	}
+	// Anyone who can reach the homeserver can invite a ghost, from other servers too: only those who
+	// may call get it into a room
+	why := ""
+	if !b.mayInvite(inviter) {
+		why = "You're not set up for phone calls here. Ask the administrator."
+	} else if b.rooms.Count(inviter) >= maxPhoneRooms {
+		why = fmt.Sprintf("You have %d phone rooms already, the most allowed. Leave some of them first.", maxPhoneRooms)
+	}
+	if why != "" {
+		log.Info().Str("why", why).Msg("invitation declined")
+		if err := b.mx.Decline(ctx, ghost, room, why); err != nil {
+			log.Warn().Err(err).Msg("declining the invitation failed")
+		}
+		return
+	}
 	if err := b.mx.Join(ctx, ghost, room); err != nil {
 		log.Err(err).Msg("join failed")
 		return
@@ -206,6 +230,18 @@ func (b *Bridge) OnInvite(ctx context.Context, room, ghost, inviter string) {
 	b.saveRoom(room, PhoneRoom{Ghost: ghost, User: inviter})
 	_ = b.mx.Notice(ctx, ghost, room, phoneRoomHelp(dial))
 	log.Info().Msg("phone room ready")
+}
+
+// maxPhoneRooms: how many phone rooms a user can have ghosts invited to.
+const maxPhoneRooms = 1000
+
+// mayInvite: users who may call (the config's, and those with a login), and those who may log in, who
+// are told how to when they call.
+func (b *Bridge) mayInvite(user string) bool {
+	if _, ok := b.caller(user); ok {
+		return true
+	}
+	return b.hasLogin != nil && b.cfg.credentialsKey != "" && loginAllowed(b.cfg.LoginsAllowed, user)
 }
 
 // phoneRoom finds the phone room between a ghost and a user, or makes one and invites the user.
@@ -243,7 +279,7 @@ func (b *Bridge) phoneRoom(ctx context.Context, ghost, user, name string) (room 
 // CallTo is the bot's call-to: it finds or makes the user's phone room for a number and returns
 // what to tell them. The user starts the call there, as in any phone room.
 func (b *Bridge) CallTo(ctx context.Context, user, number string) string {
-	lp, err := GhostLocalpart(cleanNumber(number))
+	lp, err := GhostLocalpart(b.cfg.number(number))
 	if err != nil {
 		return "❌ That isn't a number I can call. For example: call-to +1 555 123-4567, call-to 201, or call-to *43"
 	}
@@ -437,6 +473,7 @@ func (b *Bridge) start(room string, pr PhoneRoom, device string) {
 	log := b.log.With().Str("room", room).Str("user", pr.User).Str("dial", dial).Logger()
 	if why := b.cfg.refusal(u, dial); why != "" {
 		log.Info().Msg("a call that isn't allowed: refused")
+		b.metrics.ended(out, resultRefused)
 		_ = b.mx.Notice(ctx, pr.Ghost, room, why)
 		return
 	}
@@ -449,7 +486,7 @@ func (b *Bridge) start(room string, pr PhoneRoom, device string) {
 	ring := time.Duration(b.cfg.LiveKit.RingSeconds) * time.Second
 	dctx, cancel := context.WithTimeout(context.Background(), ring+15*time.Second)
 	c := &call{id: newCallID(), room: room, ghost: pr.Ghost, user: pr.User, dial: dial, state: dialing, cancel: cancel,
-		devices: map[string]bool{device: true}}
+		devices: map[string]bool{device: true}, placed: b.now()}
 	b.mu.Lock()
 	if b.calls[room] != nil {
 		b.mu.Unlock()
@@ -464,6 +501,7 @@ func (b *Bridge) start(room string, pr PhoneRoom, device string) {
 		b.mu.Unlock()
 		cancel()
 		log.Warn().Str("why", why).Msg("call out refused")
+		b.metrics.ended(out, resultRefused)
 		_ = b.mx.Notice(ctx, pr.Ghost, room, fmt.Sprintf("Not calling %s: %s.", dial, why))
 		return
 	}
@@ -513,6 +551,7 @@ func (b *Bridge) dial(ctx context.Context, c *call, u UserConfig, ring time.Dura
 		b.mu.Unlock()
 		c.cancel()
 		b.log.Info().Err(err).Str("room", c.room).Msg("call not answered")
+		b.metrics.ended(out, resultOf(err))
 		_ = b.mx.Notice(context.Background(), c.ghost, c.room, fmt.Sprintf("Call to %s: %s", c.dial, whyNot(err)))
 		return
 	}
@@ -524,6 +563,7 @@ func (b *Bridge) dial(ctx context.Context, c *call, u UserConfig, ring time.Dura
 		return
 	}
 	b.log.Info().Str("room", c.room).Str("dial", c.dial).Msg("connected")
+	b.metrics.answered(out, b.now().Sub(c.placed))
 	go b.watch(c)
 }
 
@@ -648,14 +688,20 @@ func (b *Bridge) end(c *call, why string) {
 	b.mu.Unlock()
 	c.cancel()
 	ctx := context.Background()
+	// Beside the rest, which the user sees: LiveKit takes 5 s to answer about a phone that is leaving
+	// just now, and a PBX may not answer a BYE. Waited for all the same, so that the next call's phone
+	// isn't the one removed
+	var hangups sync.WaitGroup
+	defer hangups.Wait()
 	if c.inbound {
-		b.hangupLegs(ctx, c)
+		hangups.Go(func() { b.hangupLegs(ctx, c) })
 	}
-	_ = b.lk.Remove(ctx, LiveKitRoom(c.room), Identity(c.ghost, ghostDevice))
+	hangups.Go(func() { _ = b.lk.Remove(ctx, LiveKitRoom(c.room), Identity(c.ghost, ghostDevice)) })
 	if co, ok := b.pbx.(callOuts); ok && !c.inbound {
 		go co.EndCallOut(c.id)
 	}
 	b.unpublish(c)
+	b.metrics.finished(c.inbound, state, b.now().Sub(started))
 	if state == connected {
 		d := b.now().Sub(started).Round(time.Second)
 		_ = b.mx.Notice(ctx, c.ghost, c.room, fmt.Sprintf("Call with %s ended after %d:%02d (%s).", c.dial, int(d.Minutes()), int(d.Seconds())%60, why))

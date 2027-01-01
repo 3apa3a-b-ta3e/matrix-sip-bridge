@@ -75,6 +75,9 @@ limits:                             # optional; these are the defaults
   max_total: 0                      # calls at the same time, all users (0: no limit)
   max_minutes: 240                  # the length of a call, both ways
 redact_digits: false                # true: delete digits typed during a call once they are sent
+number_rules: []                    # optional, see "How numbers are written"
+metrics:                            # optional, see "Monitoring"
+  listen: 127.0.0.1:9350
 state_path: /data/rooms.json        # the phone rooms (keep /data on a volume)
 ```
 
@@ -84,6 +87,15 @@ it's empty, the bridge still runs and logs that calls in are off).
 Registration mode (`pbx.mode: register`) replaces `ari` with a `sip` section and, for logins
 through the bot, `logins_allowed`, `servers_allowed` and `SIPBRIDGE_CREDENTIALS_KEY`:
 [docs/REGISTRATION.md](docs/REGISTRATION.md#config).
+
+**Checking a config:** `sip-bridge -check-config -config config.yaml` lists everything that's wrong
+with the file and exits with 1; secrets missing in the environment are only mentioned. The bridge
+checks the same at start, and stops at an option it doesn't know (a typo) or a value that makes no
+sense:
+
+```bash
+docker run --rm -v "$PWD/config.yaml:/config/config.yaml:ro" ghcr.io/<owner>/matrix-sip-bridge:<version> -check-config
+```
 
 ### What may be dialled
 
@@ -115,6 +127,48 @@ users:
 A pattern that isn't a valid regular expression, or a `deny` that matches everything, stops the
 bridge at start. A refused call gets a notice in the phone room.
 
+### How numbers are written
+
+The same phone can arrive as `+49 30 1234567`, `0301234567` or `0049301234567`, depending on the PBX or
+provider. Each would get a phone room of its own, and some can't be called back as they are.
+`number_rules` rewrites callers' numbers, and those given to the bot's `call-to`, before the room is
+looked up. `from` is a regular expression that has to match the whole number (without spaces, dashes and
+brackets; a leading `+` is kept), `to` is the result, with `$1` for the first group. The first rule that
+matches is used.
+
+```yaml
+number_rules:
+  - { from: "\\+49(\\d+)", to: "0$1" }       # +49 30 … is 030 …
+  - { from: "\\+(\\d+)", to: "00$1" }        # other countries
+```
+
+Rooms made before a rule was added stay as they are.
+
+### Who can reach the phone numbers
+
+Any Matrix user who can reach your homeserver, over federation too, can invite a ghost. A ghost only
+joins rooms of users who may call: those under `users`, and those whom `logins_allowed` lets log in.
+It declines every other invitation, and the bot does the same.
+
+### Monitoring
+
+- **Health:** `GET /_matrix/mau/ready` on `appservice.listen` answers 200 when the bot is set up and the
+  homeserver and LiveKit answer (asked every 30 seconds), and else 503 with the reason. The image has a
+  `HEALTHCHECK` that asks it with `sip-bridge -healthcheck`; it reads the config at the default path, so
+  with another `-config`, set the health check's too. SIP accounts that aren't registered don't make the
+  bridge unhealthy: their users are told by the bot, and the metrics count them.
+- **Metrics** for Prometheus: `GET /metrics` on `metrics.listen`, which has no password, so don't
+  publish that port. No label names a user or a number.
+
+| Metric | What |
+|---|---|
+| `sipbridge_calls_total{direction,result}` | ended calls: `answered`, `no_answer`, `busy`, `cancelled`, `declined`, `refused`, `not_found`, `failed` |
+| `sipbridge_calls_active` | calls going on, ringing ones included |
+| `sipbridge_call_seconds_total{direction}` | how long answered calls lasted |
+| `sipbridge_answer_seconds{direction}` | how long it took until calls were answered (histogram) |
+| `sipbridge_accounts`, `sipbridge_accounts_registered` | SIP accounts, and those registered now |
+| `sipbridge_info{version}` | the version |
+
 ### Restarts
 
 Calls end when the bridge stops: nobody could hang them up otherwise. Ending them and
@@ -145,10 +199,11 @@ needs the same in its local `config.json`, or it starts legacy 1:1 calls that ne
 
 ## Image and releases
 
-`ghcr.io/<owner>/matrix-sip-bridge:<version>` (amd64). `.github/workflows/image.yml` builds
+`ghcr.io/<owner>/matrix-sip-bridge:<version>` (amd64 and arm64). `.github/workflows/image.yml` builds
 it on every PR and pushes from `main` once per version: to release, bump `ARG VERSION` in the
 `Dockerfile`. A merge that doesn't bump it pushes nothing, so a deployed tag never changes. The
-build runs `go vet` and the tests; `.github/workflows/ci.yml` also runs them with the race detector.
+build runs `go vet` and the tests; `.github/workflows/ci.yml` also runs staticcheck, and the tests with
+the race detector, and `vulnerabilities.yml` looks for known vulnerabilities every week.
 
 Use a version tag rather than `latest` where you deploy it.
 
@@ -159,8 +214,8 @@ go test -tags goolm -race ./...
 ```
 
 The tests drive the call logic (`calls.go`, `inbound.go`) through fakes of Matrix, LiveKit and
-the PBX, and registration mode with real SIP on loopback; `main.go`, `matrix.go`, `livekit.go` and
-`ari.go` are the thin real clients.
+the PBX, registration mode with real SIP on loopback, and the whole bridge (`main.go`, `matrix.go`,
+`livekit.go`, `ari.go`) against servers that speak their HTTP APIs.
 
 ## Acknowledgements
 

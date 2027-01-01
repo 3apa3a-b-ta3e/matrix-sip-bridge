@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -66,6 +74,7 @@ type Config struct {
 		Listen       string   `yaml:"listen"`        // host:port, UDP and TCP, default 0.0.0.0:5070
 		Advertise    string   `yaml:"advertise"`     // host:port in Contact and Via (default: listen)
 		TrunkFrom    []string `yaml:"trunk_from"`    // addresses (or networks) livekit-sip's INVITEs come from
+		CallsFrom    []string `yaml:"calls_from"`    // more addresses (or networks) calls in come from than the accounts' servers
 		PickupPrefix string   `yaml:"pickup_prefix"` // default "pickup-"
 		Expires      int      `yaml:"expires"`       // registration lifetime asked for, default 300 s
 		// TLS accounts: the PBX's certificate is checked against the system's CAs and, if set,
@@ -74,6 +83,12 @@ type Config struct {
 		TLSCA       string `yaml:"tls_ca"`
 		TLSInsecure bool   `yaml:"tls_insecure"`
 	} `yaml:"sip"`
+	// How callers' numbers, and those typed after call-to, are written here (callerid.go)
+	NumberRules []NumberRule `yaml:"number_rules"`
+	// Where numbers for Prometheus are served (metrics.go), if set: address:port, path /metrics
+	Metrics struct {
+		Listen string `yaml:"listen"`
+	} `yaml:"metrics"`
 	// What anyone may dial, and how much (dialrules.go)
 	Dialling  DialRules             `yaml:"dialling"`
 	Limits    Limits                `yaml:"limits"`
@@ -123,154 +138,268 @@ func (c *Config) UserByExtension(ext string) (string, bool) {
 
 var extRE = regexp.MustCompile(`^[0-9]{2,6}$`)
 
+// ConfigError is everything that is wrong with the configuration, so that it can be put right at once.
+type ConfigError struct {
+	Path     string
+	Problems []string // in the file
+	Missing  []string // in the environment: secrets
+}
+
+func (e *ConfigError) Error() string {
+	return e.Path + ": " + strings.Join(append(slices.Clone(e.Problems), e.Missing...), "; ")
+}
+
+func (e *ConfigError) add(format string, args ...any) {
+	e.Problems = append(e.Problems, fmt.Sprintf(format, args...))
+}
+
+// check adds err, if there is one; where: the option, unless err names it.
+func (e *ConfigError) check(where string, err error) {
+	switch {
+	case err == nil:
+	case where == "":
+		e.add("%v", err)
+	default:
+		e.add("%s: %v", where, err)
+	}
+}
+
+// LoadConfig reads the config file, fills in defaults and the secrets from the environment, and checks
+// it all. Its error is a *ConfigError, unless the file can't be read.
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var c Config
-	if err := yaml.Unmarshal(data, &c); err != nil {
+	bad := &ConfigError{Path: path}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true) // a misspelt option would be ignored otherwise
+	var types *yaml.TypeError
+	switch err := dec.Decode(&c); {
+	case err == nil, errors.Is(err, io.EOF): // EOF: an empty file
+	case errors.As(err, &types): // the rest of the file has been read
+		for _, e := range types.Errors {
+			bad.add("%s", unknownField.ReplaceAllString(e, "there is no option $1 here"))
+		}
+	default:
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	c.livekitSecret = os.Getenv("SIPBRIDGE_LIVEKIT_SECRET")
+	c.defaults()
+	c.environment(bad)
+	c.validate(bad)
+	if len(bad.Problems)+len(bad.Missing) > 0 {
+		sort.Strings(bad.Problems)
+		sort.Strings(bad.Missing)
+		return nil, bad
+	}
+	return &c, nil
+}
+
+// yaml's "line 5: field server_allowed not found in type main.Config"
+var unknownField = regexp.MustCompile(`(?s)field (\S+) not found in type .*`)
+
+func (c *Config) defaults() {
+	set := func(p *string, v string) {
+		if *p == "" {
+			*p = v
+		}
+	}
+	set(&c.PBX.Mode, "ari")
+	set(&c.ARI.App, "sip-bridge")
+	set(&c.ARI.PickupPrefix, "*7718")
+	set(&c.LiveKit.PickupTrunk, c.LiveKit.OutboundTrunk)
 	if c.LiveKit.RingSeconds == 0 {
 		c.LiveKit.RingSeconds = 45
 	}
-	if c.ARI.App == "" {
-		c.ARI.App = "sip-bridge"
+	set(&c.StatePath, "/data/rooms.json")
+	set(&c.CryptoPath, filepath.Join(filepath.Dir(c.StatePath), "crypto.db"))
+	set(&c.LoginsPath, filepath.Join(filepath.Dir(c.StatePath), "logins.json"))
+	if c.PBX.Mode != "register" {
+		return
 	}
-	if c.ARI.PickupPrefix == "" {
-		c.ARI.PickupPrefix = "*7718"
+	set(&c.SIP.Listen, "0.0.0.0:5070")
+	set(&c.SIP.Advertise, c.SIP.Listen)
+	set(&c.SIP.PickupPrefix, "pickup-")
+	if c.SIP.Expires == 0 {
+		c.SIP.Expires = 300
 	}
+	for _, u := range c.Users {
+		if u.Register != nil {
+			set(&u.Register.Username, u.Extension)
+			set(&u.Register.Transport, "udp")
+		}
+	}
+}
+
+// environment reads the secrets.
+func (c *Config) environment(bad *ConfigError) {
+	need := func(name, what string) string {
+		v := os.Getenv(name)
+		if v == "" {
+			bad.Missing = append(bad.Missing, name+" (environment) is empty: "+what)
+		}
+		return v
+	}
+	c.livekitSecret = need("SIPBRIDGE_LIVEKIT_SECRET", "the secret of livekit.api_key")
 	if c.ARI.URL != "" {
 		c.ariPassword = os.Getenv("SIPBRIDGE_ARI_PASSWORD")
 		if c.ARI.User == "" || c.ariPassword == "" {
 			// Calls out still work: a missing secret shouldn't take the whole bridge down
 			c.ARIOff = "ari.url is set, but ari.user or SIPBRIDGE_ARI_PASSWORD (environment) is empty"
-			c.ARI.URL = ""
 		}
 	}
 	c.credentialsKey = os.Getenv("SIPBRIDGE_CREDENTIALS_KEY")
-	switch c.PBX.Mode {
-	case "", "ari":
-		c.PBX.Mode = "ari"
-	case "register":
-		if err := c.loadRegister(path); err != nil {
-			return nil, err
+	if c.PBX.Mode != "register" {
+		return
+	}
+	accounts := 0
+	for user, u := range c.Users {
+		if u.Register != nil {
+			accounts++
+			u.Register.password = need("SIPBRIDGE_SIP_PASSWORD_"+u.Extension, "users."+user+" registers")
 		}
-	default:
-		return nil, fmt.Errorf("%s: pbx.mode must be ari or register", path)
 	}
-	if c.LiveKit.PickupTrunk == "" {
-		c.LiveKit.PickupTrunk = c.LiveKit.OutboundTrunk
+	switch {
+	case accounts > 0:
+	case len(c.LoginsAllowed) == 0:
+		bad.add("pbx.mode is register, but no user has register: set up, and nobody may log in through the bot (logins_allowed)")
+	case c.credentialsKey == "":
+		need("SIPBRIDGE_CREDENTIALS_KEY", "nobody can log in through the bot, and no user has register: set up")
 	}
-	if c.StatePath == "" {
-		c.StatePath = "/data/rooms.json"
-	}
-	if c.CryptoPath == "" {
-		c.CryptoPath = filepath.Join(filepath.Dir(c.StatePath), "crypto.db")
-	}
-	if c.LoginsPath == "" {
-		c.LoginsPath = filepath.Join(filepath.Dir(c.StatePath), "logins.json")
-	}
+}
+
+// Ring times: shorter ones are over before anyone can answer, and clients stop ringing after two
+// minutes at the latest (MSC4075).
+const minRing, maxRing = 5, 120
+
+var (
+	userIDRE = regexp.MustCompile(`^@[^:\s]+:[^\s/]+$`)
+	domainRE = regexp.MustCompile(`^[A-Za-z0-9.-]+(:[0-9]+)?$`)
+	hostRE   = regexp.MustCompile(`^[A-Za-z0-9_]([A-Za-z0-9_.-]*[A-Za-z0-9_.])?$`)
+)
+
+func (c *Config) validate(bad *ConfigError) {
 	for name, v := range map[string]string{
 		"homeserver.url": c.Homeserver.URL, "homeserver.domain": c.Homeserver.Domain,
 		"appservice.listen": c.AppService.Listen, "appservice.registration": c.AppService.Registration,
 		"livekit.url": c.LiveKit.URL, "livekit.api_key": c.LiveKit.APIKey,
 		"livekit.service_url": c.LiveKit.ServiceURL, "livekit.outbound_trunk": c.LiveKit.OutboundTrunk,
-		"SIPBRIDGE_LIVEKIT_SECRET (environment)": c.livekitSecret,
 	} {
 		if v == "" {
-			return nil, fmt.Errorf("%s: %s is missing", path, name)
+			bad.add("%s is missing", name)
 		}
 	}
-	if _, port, err := net.SplitHostPort(c.AppService.Listen); err != nil {
-		return nil, fmt.Errorf("%s: appservice.listen must be address:port, like 0.0.0.0:29350, not %q", path, c.AppService.Listen)
-	} else if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-		return nil, fmt.Errorf("%s: appservice.listen: %q isn't a port", path, port)
+	bad.check("homeserver.url", checkURL(c.Homeserver.URL, "http", "https"))
+	bad.check("livekit.url", checkURL(c.LiveKit.URL, "http", "https", "ws", "wss"))
+	bad.check("livekit.service_url", checkURL(c.LiveKit.ServiceURL, "http", "https"))
+	bad.check("ari.url", checkURL(c.ARI.URL, "http", "https"))
+	if d := c.Homeserver.Domain; d != "" && !domainRE.MatchString(d) {
+		bad.add("homeserver.domain is the part after the colon in user IDs, like example.com, not %q", d)
 	}
-	if err := c.Dialling.compile("dialling"); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+	if c.AppService.Listen != "" {
+		bad.check("appservice.listen", checkHostPort(c.AppService.Listen))
 	}
-	if err := c.Limits.check(); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+	if c.Metrics.Listen != "" {
+		bad.check("metrics.listen", checkHostPort(c.Metrics.Listen))
 	}
-	for user, u := range c.Users {
-		if err := u.Dialling.compile("users." + user); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+	if r := c.LiveKit.RingSeconds; r < minRing || r > maxRing {
+		bad.add("livekit.ring_seconds must be from %d to %d, not %d", minRing, maxRing, r)
+	}
+	bad.check("", c.Dialling.compile("dialling"))
+	bad.check("", c.Limits.check())
+	for i := range c.NumberRules {
+		bad.check("number_rules", c.NumberRules[i].compile())
+	}
+	for _, p := range c.LoginsAllowed {
+		if server, whole := strings.CutPrefix(p, "*:"); p != "*" && !userIDRE.MatchString(p) && !(whole && domainRE.MatchString(server)) {
+			bad.add(`logins_allowed: %q is neither a user ID nor "*:<server>" nor "*"`, p)
 		}
+	}
+	for _, e := range c.ServersAllowed {
+		_, notNet := parseNetworks([]string{e})
+		if e != "public" && notNet != nil && (strings.Contains(e, "/") || !hostRE.MatchString(e)) {
+			bad.add(`servers_allowed: %q is neither a host name (without a port) nor an address nor a network like 192.0.2.0/24 nor "public"`, e)
+		}
+	}
+	extensions := map[string]string{}
+	for _, user := range slices.Sorted(maps.Keys(c.Users)) {
+		u := c.Users[user]
+		if !userIDRE.MatchString(user) {
+			bad.add("users: %q isn't a user ID like @alice:example.com", user)
+		}
+		bad.check("", u.Dialling.compile("users."+user))
 		c.Users[user] = u
-	}
-	seen := map[string]string{}
-	for user, u := range c.Users {
 		if !extRE.MatchString(u.Extension) {
-			return nil, fmt.Errorf("%s: users.%s.extension must be 2-6 digits", path, user)
+			bad.add("users.%s.extension must be 2-6 digits", user)
+		} else if other, dup := extensions[u.Extension]; dup {
+			bad.add("users %s and %s have the same extension %s", other, user, u.Extension)
 		}
-		if other, dup := seen[u.Extension]; dup {
-			return nil, fmt.Errorf("%s: users %s and %s have the same extension %s", path, other, user, u.Extension)
-		}
-		seen[u.Extension] = user
+		extensions[u.Extension] = user
 	}
-	return &c, nil
+	switch c.PBX.Mode {
+	case "ari":
+	case "register":
+		c.validateRegister(bad)
+	default:
+		bad.add("pbx.mode must be ari or register, not %q", c.PBX.Mode)
+	}
 }
 
-func (c *Config) loadRegister(path string) error {
-	if c.SIP.Listen == "" {
-		c.SIP.Listen = "0.0.0.0:5070"
-	}
-	if c.SIP.Advertise == "" {
-		c.SIP.Advertise = c.SIP.Listen
-	}
-	if c.SIP.PickupPrefix == "" {
-		c.SIP.PickupPrefix = "pickup-"
-	}
-	if c.SIP.Expires == 0 {
-		c.SIP.Expires = 300
-	}
-	for _, hp := range []string{c.SIP.Listen, c.SIP.Advertise} {
-		if _, _, err := net.SplitHostPort(hp); err != nil {
-			return fmt.Errorf("%s: sip.listen and sip.advertise are host:port (%q)", path, hp)
-		}
-	}
+func (c *Config) validateRegister(bad *ConfigError) {
+	bad.check("sip.listen", checkHostPort(c.SIP.Listen))
+	bad.check("sip.advertise", checkHostPort(c.SIP.Advertise))
 	if h, _, _ := net.SplitHostPort(c.SIP.Advertise); h == "0.0.0.0" || h == "::" {
-		return fmt.Errorf("%s: sip.advertise must be an address the PBX can reach, not %s", path, h)
+		bad.add("sip.advertise must be an address the PBX can reach, not %s", h)
 	}
 	if len(c.SIP.TrunkFrom) == 0 {
-		return fmt.Errorf("%s: sip.trunk_from is needed: where livekit-sip's INVITEs come from", path)
+		bad.add("sip.trunk_from is needed: where livekit-sip's INVITEs come from")
 	}
-	if _, err := parseNetworks(c.SIP.TrunkFrom); err != nil {
-		return fmt.Errorf("%s: sip.trunk_from: %w", path, err)
+	_, err := parseNetworks(c.SIP.TrunkFrom)
+	bad.check("sip.trunk_from", err)
+	_, err = parseNetworks(c.SIP.CallsFrom)
+	bad.check("sip.calls_from", err)
+	if c.SIP.Expires < 30 || c.SIP.Expires > 86400 {
+		bad.add("sip.expires must be from 30 to 86400 seconds, not %d", c.SIP.Expires)
 	}
 	usernames := map[string]bool{}
-	for user, u := range c.Users {
-		r := u.Register
+	for _, user := range slices.Sorted(maps.Keys(c.Users)) {
+		r := c.Users[user].Register
 		if r == nil {
 			continue
 		}
 		if r.Server == "" {
-			return fmt.Errorf("%s: users.%s.register.server is missing", path, user)
+			bad.add("users.%s.register.server is missing", user)
 		}
-		if r.Username == "" {
-			r.Username = u.Extension
-		}
-		switch r.Transport {
-		case "":
-			r.Transport = "udp"
-		case "udp", "tcp", "tls":
-		default:
-			return fmt.Errorf("%s: users.%s.register.transport is udp, tcp or tls", path, user)
+		if r.Transport != "udp" && r.Transport != "tcp" && r.Transport != "tls" {
+			bad.add("users.%s.register.transport is udp, tcp or tls, not %q", user, r.Transport)
 		}
 		if usernames[r.Username] {
-			return fmt.Errorf("%s: two users register as %s", path, r.Username)
+			bad.add("two users register as %s", r.Username)
 		}
 		usernames[r.Username] = true
-		env := "SIPBRIDGE_SIP_PASSWORD_" + u.Extension
-		if r.password = os.Getenv(env); r.password == "" {
-			return fmt.Errorf("%s: users.%s registers, but %s (environment) is empty", path, user, env)
-		}
 	}
-	if len(usernames) == 0 && (len(c.LoginsAllowed) == 0 || c.credentialsKey == "") {
-		return fmt.Errorf("%s: pbx.mode is register, but no user has register: set up, and logins through the bot are off (logins_allowed, SIPBRIDGE_CREDENTIALS_KEY)", path)
+}
+
+// checkURL: raw is empty (something else says so if it is needed) or a URL with a host.
+func checkURL(raw string, schemes ...string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || !slices.Contains(schemes, u.Scheme) {
+		return fmt.Errorf("%q isn't a URL like %s://host:port", raw, schemes[0])
+	}
+	return nil
+}
+
+func checkHostPort(s string) error {
+	_, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return fmt.Errorf("must be address:port, like 0.0.0.0:5070, not %q", s)
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return fmt.Errorf("%q isn't a port", port)
 	}
 	return nil
 }

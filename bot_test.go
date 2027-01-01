@@ -18,13 +18,25 @@ type fakeBotMatrix struct {
 	mu        sync.Mutex
 	notices   []string
 	redacted  []string
+	joined    []string
 	left      []string
 	created   []string
 	encrypted bool
 	members   int
 }
 
-func (f *fakeBotMatrix) Join(context.Context, string, string) error { return nil }
+func (f *fakeBotMatrix) Join(_ context.Context, _, r string) error {
+	f.mu.Lock()
+	f.joined = append(f.joined, r)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeBotMatrix) Decline(_ context.Context, _, r, why string) error {
+	f.mu.Lock()
+	f.notices = append(f.notices, "declined "+r+" "+why)
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeBotMatrix) Leave(_ context.Context, _, r string) error {
 	f.mu.Lock()
 	f.left = append(f.left, r)
@@ -251,11 +263,11 @@ func TestBotRooms(t *testing.T) {
 	}
 	b.e2ee = func() bool { return false }
 
-	// Users not allowed: the bot leaves
+	// Users not allowed: the bot doesn't even join
 	b.OnInvite(ctx, "!x:k", "@x:evil")
-	mx.wait(t, "aren't allowed")
-	if logins.Room("@x:evil") != "" {
-		t.Fatal("stored a room for a user not allowed")
+	mx.wait(t, "declined !x:k You aren't allowed")
+	if logins.Room("@x:evil") != "" || slices.Contains(mx.joined, "!x:k") {
+		t.Fatal("joined or stored a room for a user not allowed")
 	}
 
 	// A user with an account from the config doesn't log in
@@ -268,7 +280,7 @@ func TestBotRooms(t *testing.T) {
 	// No logins configured: the bot says so
 	off := NewBot("@sip:k", b.cfg, mx, acc, nil, zerolog.Nop())
 	off.OnInvite(ctx, "!o:k", "@o:k")
-	mx.wait(t, "isn't enabled")
+	mx.wait(t, "declined !o:k Logging in with your own SIP account isn't enabled")
 }
 
 func TestParseServer(t *testing.T) {

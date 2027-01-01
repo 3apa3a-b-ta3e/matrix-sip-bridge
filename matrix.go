@@ -40,6 +40,11 @@ func (m asMatrix) Leave(ctx context.Context, ghost, room string) error {
 	return err
 }
 
+func (m asMatrix) Decline(ctx context.Context, ghost, room, reason string) error {
+	_, err := m.intent(ghost).LeaveRoom(ctx, id.RoomID(room), &mautrix.ReqLeave{Reason: reason})
+	return err
+}
+
 func (m asMatrix) Encrypted(ctx context.Context, ghost, room string) (bool, error) {
 	var c event.EncryptionEventContent
 	err := m.intent(ghost).StateEvent(ctx, id.RoomID(room), event.StateEncryption, "", &c)

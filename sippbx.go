@@ -45,7 +45,9 @@ type sipPBX struct {
 	advHost string
 	advPort int
 	trunk   []netip.Prefix // livekit-sip's addresses
-	every   time.Duration  // keepalive interval
+	// callsFrom: where else calls in come from, besides the accounts' servers (sip.calls_from)
+	callsFrom []netip.Prefix
+	every     time.Duration // keepalive interval
 
 	mu       sync.Mutex
 	legs     map[string]*sipLeg           // by channel ID (the dialog's ID)
@@ -56,9 +58,11 @@ type sipPBX struct {
 	accounts map[string]*sipAccount       // by contact user: what the PBX calls back
 	trials   map[string]*sipAccount       // logins being tried, by Matrix user (siplogin.go)
 	resolve  func(ctx context.Context, host string) ([]string, error)
-	runCtx   context.Context // set by Run once the listeners are up; accounts run under it
-	allowed  []string        // servers_allowed: checked again whenever a login's server is looked up
-	wg       sync.WaitGroup  // the accounts' loops
+	// resolveSRV is net.Resolver's LookupSRV: sorted by priority, and at random by weight
+	resolveSRV func(ctx context.Context, service, proto, name string) (string, []*net.SRV, error)
+	runCtx     context.Context // set by Run once the listeners are up; accounts run under it
+	allowed    []string        // servers_allowed: checked again whenever a login's server is looked up
+	wg         sync.WaitGroup  // the accounts' loops
 
 	// A registration that fails is retried after retryFirst, then after twice as long each time, up
 	// to retryMost. The user hears of it once it has been failing for alarmAfter: a PBX that restarts,
@@ -68,6 +72,8 @@ type sipPBX struct {
 	// onStatus hears when an account's registration starts or stops working (the bot tells the
 	// user); called without p.mu held
 	onStatus func(user string, ok bool, why string)
+	// onRefused hears once per login of a call in for it that came from an address it isn't taken from
+	onRefused func(user, from string)
 }
 
 type sipLeg struct {
@@ -92,6 +98,7 @@ type sipAccount struct {
 	transport string // udp, tcp, tls
 	host      string
 	port      int
+	srv       bool // given without a port: SRV records are looked up (sipserver.go)
 	fromLogin bool // made through the bot (else from the config)
 	// replaced: another account took over its contact, so it doesn't unregister when it stops
 	replaced atomic.Bool
@@ -106,7 +113,10 @@ type sipAccount struct {
 	realm    string          // what the server's last challenge asked for
 	algo     string          //
 	ips      map[string]bool // the server's addresses: calls in are accepted from these only
-	dest     string          // the address requests go to: a login's checked address, not its name
+	dests    []string        // where requests can go, in the order to try
+	dest     int             // the one that is used
+	viaSRV   bool            // dests come from SRV records
+	refused  bool            // onRefused has been told
 	ok       bool
 	lastErr  string
 	until    time.Time
@@ -172,16 +182,19 @@ func newSIPPBX(cfg *Config, log zerolog.Logger) (*sipPBX, error) {
 	}
 	p := &sipPBX{cfg: cfg, log: log, ua: ua, srv: srv, cli: cli, advHost: advHost, advPort: advPort,
 		every: keepaliveEvery, retryFirst: 5 * time.Second, retryMost: 5 * time.Minute, alarmAfter: time.Minute,
-		onStatus: func(string, bool, string) {}, allowed: cfg.ServersAllowed,
+		onStatus: func(string, bool, string) {}, onRefused: func(string, string) {}, allowed: cfg.ServersAllowed,
 		legs: map[string]*sipLeg{}, outs: map[string]*outCall{}, calling: map[*outCall]bool{},
 		expected: map[string]DialRequest{}, acks: map[string]chan *sip.Request{},
 		accounts: map[string]*sipAccount{}, trials: map[string]*sipAccount{},
-		resolve: net.DefaultResolver.LookupHost}
+		resolve: net.DefaultResolver.LookupHost, resolveSRV: net.DefaultResolver.LookupSRV}
 	p.dua = &sipgo.DialogUA{Client: cli, ContactHDR: sip.ContactHeader{
 		Address: sip.Uri{Scheme: "sip", User: "matrix-sip-bridge", Host: advHost, Port: advPort}}}
 	p.dcTCP = sipgo.NewDialogClientCache(cli, p.dua.ContactHDR)
 	if p.trunk, err = parseNetworks(cfg.SIP.TrunkFrom); err != nil {
 		return nil, fmt.Errorf("sip.trunk_from: %w", err)
+	}
+	if p.callsFrom, err = parseNetworks(cfg.SIP.CallsFrom); err != nil {
+		return nil, fmt.Errorf("sip.calls_from: %w", err)
 	}
 	for user, u := range cfg.Users {
 		if u.Register == nil {
@@ -192,7 +205,7 @@ func newSIPPBX(cfg *Config, log zerolog.Logger) (*sipPBX, error) {
 			return nil, fmt.Errorf("users.%s.register.server: %w", user, err)
 		}
 		p.accounts[u.Register.Username] = &sipAccount{user: user, contact: u.Register.Username,
-			username: u.Register.Username, transport: u.Register.Transport, host: host, port: port,
+			username: u.Register.Username, transport: u.Register.Transport, host: host, port: port, srv: wantsSRV(u.Register.Server),
 			cred: SIPCred{Username: u.Register.Username, Password: u.Register.password}}
 	}
 	srv.OnInvite(p.guard("INVITE", p.onInvite))
@@ -240,6 +253,7 @@ func (p *sipPBX) Run(ctx context.Context) {
 	p.dcUDP = sipgo.NewDialogClientCache(p.udpCli, p.dua.ContactHDR)
 	go func() { _ = p.srv.ServeUDP(udp) }()
 	tcpReady, tcpFailed := make(chan struct{}, 1), make(chan error, 1)
+	//lint:ignore SA1029 the key is sipgo's
 	tctx := context.WithValue(lctx, sipgo.ListenReadyCtxKey, sipgo.ListenReadyFuncCtxValue(func(string, string) { tcpReady <- struct{}{} }))
 	go func() {
 		if err := p.srv.ListenAndServe(tctx, "tcp", p.cfg.SIP.Listen); err != nil && lctx.Err() == nil {
@@ -352,7 +366,7 @@ func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
 	wasOK, told := false, false
 	var failing time.Time // since when; zero: it isn't
 	for {
-		got, err := p.register(ctx, a, callID, tag, &cseq, p.cfg.SIP.Expires)
+		got, err := p.registerAnywhere(ctx, a, callID, tag, &cseq)
 		a.mu.Lock()
 		a.ok = err == nil
 		if err != nil {
@@ -462,7 +476,7 @@ func (p *sipPBX) keepalive(ctx context.Context, a *sipAccount) {
 		if !resolved {
 			continue
 		}
-		req := sip.NewRequest(sip.OPTIONS, sip.Uri{Scheme: "sip", Host: a.host, Port: a.port})
+		req := sip.NewRequest(sip.OPTIONS, a.uri(""))
 		// From the account: Asterisk logs requests from names it doesn't know as attempts to break in
 		// (and fail2ban counts them)
 		from := &sip.FromHeader{Address: sip.Uri{Scheme: "sip", User: a.username, Host: a.host}, Params: sip.NewParams()}
@@ -526,6 +540,22 @@ func (p *sipPBX) register(ctx context.Context, a *sipAccount, callID sip.CallIDH
 	return got, err
 }
 
+// registerAnywhere registers at the first of the server's addresses that answers, beginning with the
+// one used until now.
+func (p *sipPBX) registerAnywhere(ctx context.Context, a *sipAccount, callID sip.CallIDHeader, tag string, cseq *uint32) (time.Duration, error) {
+	for tried := 1; ; tried++ {
+		at := a.destination()
+		got, err := p.register(ctx, a, callID, tag, cseq, p.cfg.SIP.Expires)
+		if !errors.As(err, new(unavailable)) || ctx.Err() != nil {
+			return got, err
+		}
+		if n := a.nextDestination(); tried >= n {
+			return got, err
+		}
+		p.log.Warn().Err(err).Str("account", a.name()).Str("address", at).Str("next", a.destination()).Msg("registering at the server's next address")
+	}
+}
+
 // tooBrief is a 423 answer: the seconds a registration has to last at least.
 type tooBrief int
 
@@ -535,11 +565,11 @@ func (t tooBrief) Error() string {
 
 // sendRegister sends one REGISTER, answering a digest challenge.
 func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.CallIDHeader, tag string, cseq *uint32, expires int) (time.Duration, error) {
-	if err := p.refreshServerIPs(ctx, a); err != nil {
+	if err := p.refreshServer(ctx, a); err != nil {
 		return 0, err
 	}
 	aor := sip.Uri{Scheme: "sip", User: a.username, Host: a.host}
-	req := sip.NewRequest(sip.REGISTER, sip.Uri{Scheme: "sip", Host: a.host, Port: a.port})
+	req := sip.NewRequest(sip.REGISTER, a.uri(""))
 	from := &sip.FromHeader{Address: aor, Params: sip.NewParams()}
 	from.Params.Add("tag", tag)
 	contact := &sip.ContactHeader{Address: sip.Uri{Scheme: "sip", User: a.contact, Host: p.advHost, Port: p.advPort}}
@@ -591,7 +621,7 @@ func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.Cal
 	}
 	*cseq = req.CSeq().SeqNo + 1
 	if err != nil {
-		return 0, fmt.Errorf("no answer from %s: %w", a.host, err)
+		return 0, unavailable{fmt.Errorf("no answer from %s: %w", a.host, err)}
 	}
 	switch {
 	case res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 407:
@@ -599,6 +629,8 @@ func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.Cal
 	case res.StatusCode == 423 && res.GetHeader("Min-Expires") != nil:
 		n, _ := strconv.Atoi(strings.TrimSpace(res.GetHeader("Min-Expires").Value()))
 		return 0, tooBrief(n)
+	case res.StatusCode == 503:
+		return 0, unavailable{fmt.Errorf("503 %s", res.Reason)}
 	case res.StatusCode != 200:
 		return 0, fmt.Errorf("%d %s", res.StatusCode, res.Reason)
 	}
@@ -638,61 +670,6 @@ func grantedExpiry(res *sip.Response, user string, asked int) time.Duration {
 	return time.Duration(max(secs, 10)) * time.Second // not less: it's refreshed before it's over
 }
 
-// refreshServerIPs keeps the account's server addresses (calls in are only taken from them),
-// looked up again every 10 minutes.
-func (p *sipPBX) refreshServerIPs(ctx context.Context, a *sipAccount) error {
-	a.mu.Lock()
-	fresh, known := time.Since(a.resolved) < 10*time.Minute, len(a.ips) > 0
-	a.mu.Unlock()
-	if fresh {
-		return nil
-	}
-	var ips []string
-	if net.ParseIP(a.host) != nil {
-		ips = []string{a.host}
-	} else {
-		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		var err error
-		if ips, err = p.resolve(rctx, a.host); err != nil || len(ips) == 0 {
-			if known { // the addresses until now will do until the name server answers again
-				p.log.Warn().Err(err).Str("host", a.host).Msg("looking up the server failed: using the addresses it had")
-				return nil
-			}
-			return fmt.Errorf("host %s not found: %v", a.host, err)
-		}
-	}
-	dest := net.JoinHostPort(a.host, strconv.Itoa(a.port))
-	if a.fromLogin {
-		// A name a user typed may resolve elsewhere later: the addresses are checked again, and
-		// requests go to the checked address, not to the name (which sipgo would look up again)
-		if err := serverAllowed(ctx, p.allowed, a.host, func(context.Context, string) ([]string, error) { return ips, nil }); err != nil {
-			return err
-		}
-		if a.transport != "tls" || p.cfg.SIP.TLSInsecure { // TLS: the certificate check (siptls.go)
-			dest = net.JoinHostPort(ips[0], strconv.Itoa(a.port))
-		}
-	}
-	set := map[string]bool{}
-	for _, ip := range ips {
-		set[ip] = true
-	}
-	a.mu.Lock()
-	a.ips, a.dest, a.resolved = set, dest, time.Now()
-	a.mu.Unlock()
-	return nil
-}
-
-// destination is where an account's requests go (see refreshServerIPs).
-func (a *sipAccount) destination() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.dest != "" {
-		return a.dest
-	}
-	return net.JoinHostPort(a.host, strconv.Itoa(a.port))
-}
-
 func sourceIP(req *sip.Request) string {
 	host, _, err := net.SplitHostPort(req.Source())
 	if err != nil {
@@ -715,19 +692,7 @@ func (p *sipPBX) guard(what string, h func(*sip.Request, sip.ServerTransaction))
 }
 
 // fromTrunk: an address livekit-sip's INVITEs may come from.
-func (p *sipPBX) fromTrunk(src string) bool {
-	ip, err := netip.ParseAddr(src)
-	if err != nil {
-		return false
-	}
-	ip = ip.Unmap().WithZone("")
-	for _, n := range p.trunk {
-		if n.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
+func (p *sipPBX) fromTrunk(src string) bool { return inNetworks(p.trunk, src) }
 
 func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	if inDialog(req) {
@@ -757,15 +722,16 @@ func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		p.mu.Lock()
 		a := p.accounts[user]
 		p.mu.Unlock()
-		allowed := false
-		if a != nil {
-			a.mu.Lock()
-			allowed = a.ips[src]
-			a.mu.Unlock()
-		}
-		if !allowed { // the same answer either way: it doesn't tell which accounts exist
+		if a == nil || !p.takesFrom(a, req) { // the same answer either way: it doesn't tell which accounts exist
 			if a != nil {
-				p.log.Warn().Str("from", src).Str("account", user).Msg("INVITE for an account from an address that isn't its server: refused")
+				p.log.Warn().Str("from", src).Str("account", a.name()).Msg("INVITE for an account from an address that isn't its server's nor in sip.calls_from: refused")
+				a.mu.Lock()
+				tell := a.fromLogin && !a.refused // a login's contact isn't guessed by scanners, as an extension is
+				a.refused = a.refused || tell
+				a.mu.Unlock()
+				if tell {
+					p.onRefused(a.user, src)
+				}
 			}
 			_ = tx.Respond(sip.NewResponseFromRequest(req, 404, "Not Found", nil))
 			return
@@ -789,9 +755,7 @@ func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	ev := ARIEvent{Type: "StasisStart", Args: args}
 	ev.Channel.ID = leg.id
 	ev.Channel.Name = "SIP/" + req.Source()
-	if f := req.From(); f != nil {
-		ev.Channel.Caller.Number, ev.Channel.Caller.Name = f.Address.User, f.DisplayName
-	}
+	ev.Channel.Caller.Number, ev.Channel.Caller.Name = callerID(req)
 	p.log.Info().Str("channel", leg.id).Strs("args", args).Str("from", src).Msg("INVITE")
 	p.emit(ev)
 

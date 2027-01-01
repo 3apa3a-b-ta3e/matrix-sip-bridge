@@ -19,6 +19,7 @@ import (
 type BotMatrix interface {
 	Join(ctx context.Context, as, room string) error
 	Leave(ctx context.Context, as, room string) error
+	Decline(ctx context.Context, as, room, reason string) error
 	Encrypted(ctx context.Context, as, room string) (bool, error)
 	Members(ctx context.Context, as, room string) (int, error)
 	CreateDM(ctx context.Context, creator, user, topic string, closed bool) (string, error)
@@ -93,19 +94,22 @@ func (b *Bot) say(ctx context.Context, room, text string) {
 // end-to-end encryption (it can't read encrypted messages); otherwise it makes such a room.
 func (b *Bot) OnInvite(ctx context.Context, room, user string) {
 	log := b.log.With().Str("room", room).Str("user", user).Logger()
-	if err := b.mx.Join(ctx, b.id, room); err != nil {
-		log.Err(err).Msg("bot: join failed")
-		return
-	}
+	why := ""
 	switch {
 	case !b.enabled():
-		b.say(ctx, room, "Logging in with your own SIP account isn't enabled on this bridge.")
-		_ = b.mx.Leave(ctx, b.id, room)
-		return
+		why = "Logging in with your own SIP account isn't enabled on this bridge."
 	case !loginAllowed(b.cfg.LoginsAllowed, user):
-		b.say(ctx, room, "You aren't allowed to log in on this bridge; ask the administrator.")
-		_ = b.mx.Leave(ctx, b.id, room)
-		log.Info().Msg("bot: invite from a user not in logins_allowed")
+		why = "You aren't allowed to log in on this bridge; ask the administrator."
+	}
+	if why != "" {
+		log.Info().Str("why", why).Msg("bot: invitation declined")
+		if err := b.mx.Decline(ctx, b.id, room, why); err != nil {
+			log.Warn().Err(err).Msg("bot: declining the invitation failed")
+		}
+		return
+	}
+	if err := b.mx.Join(ctx, b.id, room); err != nil {
+		log.Err(err).Msg("bot: join failed")
 		return
 	}
 	enc, err := b.mx.Encrypted(ctx, b.id, room)
@@ -499,6 +503,16 @@ func (b *Bot) RegistrationChanged(user string, ok bool, why string) {
 		text = "⚠️ Your SIP account's registration failed: " + why + ". I keep retrying; if your password changed, send login again."
 	}
 	go b.say(context.Background(), room, text) // not holding up the registration loop
+}
+
+// CallRefused tells a user that a call for their login wasn't taken, because of where it came from.
+func (b *Bot) CallRefused(user, from string) {
+	if !b.enabled() {
+		return
+	}
+	if room := b.logins.Room(user); room != "" {
+		go b.say(context.Background(), room, "⚠️ Calls for your SIP account come from "+from+", which isn't an address of your SIP server, so they are refused. If it belongs to your provider, ask the administrator to allow it (sip.calls_from).")
+	}
 }
 
 // RestoreLogins registers the stored logins at startup.
