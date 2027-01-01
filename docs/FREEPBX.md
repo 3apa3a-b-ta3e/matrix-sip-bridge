@@ -57,7 +57,9 @@ password_format=plain
 password=<random>
 ```
 
-Let only the bridge's address reach port 8088 (the PBX's firewall). The bridge's config names
+Let only the bridge's address reach port 8088 (the PBX's firewall). Unless the network between them is
+private, use Asterisk's HTTPS port (`https://pbx:8089`, `tlsenable` in `http.conf`): over plain HTTP the
+password can be read on the way. The bridge's config names
 the URL and user; the password is `SIPBRIDGE_ARI_PASSWORD`.
 
 ## Testing without a desk phone

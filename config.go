@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,8 @@ import (
 type UserConfig struct {
 	Extension string `yaml:"extension"` // the office extension calls go out as (X-Matrix-Extension)
 	Outside   bool   `yaml:"outside"`   // may call numbers outside the office
+	// Which numbers this user may call (dialrules.go): allow replaces outside and dialling.allow
+	Dialling DialRules `yaml:",inline"`
 	// Registration mode: the SIP account the bridge registers for this user (step 1: from the
 	// config; the password comes from SIPBRIDGE_SIP_PASSWORD_<EXTENSION>)
 	Register *RegisterConfig `yaml:"register"`
@@ -61,7 +64,7 @@ type Config struct {
 	SIP struct {
 		Listen       string   `yaml:"listen"`        // host:port, UDP and TCP, default 0.0.0.0:5070
 		Advertise    string   `yaml:"advertise"`     // host:port in Contact and Via (default: listen)
-		TrunkFrom    []string `yaml:"trunk_from"`    // addresses livekit-sip's pickup INVITEs may come from
+		TrunkFrom    []string `yaml:"trunk_from"`    // addresses (or networks) livekit-sip's INVITEs come from
 		PickupPrefix string   `yaml:"pickup_prefix"` // default "pickup-"
 		Expires      int      `yaml:"expires"`       // registration lifetime asked for, default 300 s
 		// TLS accounts: the PBX's certificate is checked against the system's CAs and, if set,
@@ -70,6 +73,9 @@ type Config struct {
 		TLSCA       string `yaml:"tls_ca"`
 		TLSInsecure bool   `yaml:"tls_insecure"`
 	} `yaml:"sip"`
+	// What anyone may dial, and how much (dialrules.go)
+	Dialling  DialRules             `yaml:"dialling"`
+	Limits    Limits                `yaml:"limits"`
 	Users     map[string]UserConfig `yaml:"users"`
 	StatePath string                `yaml:"state_path"`
 
@@ -173,6 +179,18 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, fmt.Errorf("%s: %s is missing", path, name)
 		}
 	}
+	if err := c.Dialling.compile("dialling"); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := c.Limits.check(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for user, u := range c.Users {
+		if err := u.Dialling.compile("users." + user); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		c.Users[user] = u
+	}
 	seen := map[string]string{}
 	for user, u := range c.Users {
 		if !extRE.MatchString(u.Extension) {
@@ -210,6 +228,9 @@ func (c *Config) loadRegister(path string) error {
 	if len(c.SIP.TrunkFrom) == 0 {
 		return fmt.Errorf("%s: sip.trunk_from is needed: where livekit-sip's INVITEs come from", path)
 	}
+	if _, err := parseNetworks(c.SIP.TrunkFrom); err != nil {
+		return fmt.Errorf("%s: sip.trunk_from: %w", path, err)
+	}
 	usernames := map[string]bool{}
 	for user, u := range c.Users {
 		r := u.Register
@@ -242,4 +263,22 @@ func (c *Config) loadRegister(path string) error {
 		return fmt.Errorf("%s: pbx.mode is register, but no user has register: set up, and logins through the bot are off (logins_allowed, SIPBRIDGE_CREDENTIALS_KEY)", path)
 	}
 	return nil
+}
+
+// parseNetworks reads addresses and CIDR networks.
+func parseNetworks(list []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, s := range list {
+		if ip, err := netip.ParseAddr(s); err == nil {
+			ip = ip.Unmap()
+			out = append(out, netip.PrefixFrom(ip, ip.BitLen()))
+			continue
+		}
+		n, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("%q is neither an address nor a network like 192.0.2.0/24", s)
+		}
+		out = append(out, n.Masked())
+	}
+	return out, nil
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -49,6 +50,13 @@ func (r *Rooms) Find(ghost, user string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// All is a copy of the phone rooms.
+func (r *Rooms) All() map[string]PhoneRoom {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return maps.Clone(r.m)
 }
 
 func (r *Rooms) Set(roomID string, p PhoneRoom) error {

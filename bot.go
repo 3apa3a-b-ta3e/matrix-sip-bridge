@@ -37,6 +37,7 @@ type SIPAccounts interface {
 // loginFlowAge: a login left half-way is forgotten after this long.
 const loginFlowAge = 10 * time.Minute
 
+// loginFlow: its fields don't change any more once it is registering.
 type loginFlow struct {
 	step                        int // 1: server, 2: username, 3: password, 4: registering
 	server, transport, username string
@@ -58,11 +59,15 @@ type Bot struct {
 	mu     sync.Mutex
 	flows  map[string]*loginFlow
 	failed map[string]bool // users told that their registration failed
+	// refused: when a user's last login failed. An unknown message soon after may be another try
+	// at the password.
+	refused map[string]time.Time
 }
 
 func NewBot(id string, cfg *Config, mx BotMatrix, acc SIPAccounts, logins *Logins, log zerolog.Logger) *Bot {
 	return &Bot{id: id, cfg: cfg, mx: mx, acc: acc, logins: logins, log: log,
-		lookup: net.DefaultResolver.LookupHost, e2ee: func() bool { return false }, flows: map[string]*loginFlow{}, failed: map[string]bool{}}
+		lookup: net.DefaultResolver.LookupHost, e2ee: func() bool { return false }, flows: map[string]*loginFlow{}, failed: map[string]bool{},
+		refused: map[string]time.Time{}}
 }
 
 // enabled: logins through the bot work here.
@@ -72,7 +77,7 @@ const botTopic = "SIP login for phone calls. Not end-to-end encrypted: the bot d
 
 const botHelp = `Commands:
 • call-to <number> — get a room for calling a number (e.g. call-to +1 555 123-4567)
-• login — log in with your SIP account (server, username, password)
+• login — log in with your SIP account (server, username, password); an earlier login stays until the new one works
 • status — your registration
 • relogin — register again with what's stored
 • logout — unregister and forget your credentials
@@ -145,42 +150,89 @@ func (b *Bot) OnInvite(ctx context.Context, room, user string) {
 
 // Accepts: room is user's room with the bot (where their encrypted messages are worth decrypting).
 func (b *Bot) Accepts(user, room string) bool {
-	return user != b.id && b.enabled() && b.logins.Room(user) == room
+	return user != b.id && b.enabled() && (b.logins.Room(user) == room || b.logins.Asked(user) == room)
+}
+
+// isCommand: a message that is one of the bot's commands, and so not a password.
+func (b *Bot) isCommand(cmd string) bool {
+	switch cmd {
+	case "help", "!help", "?", "cancel", "login", "status", "logout", "relogin", "call", "call-to":
+		return true
+	}
+	word, number, _ := strings.Cut(cmd, " ")
+	_, err := GhostLocalpart(cleanNumber(number))
+	return err == nil && (word == "call-to" || word == "call")
+}
+
+// deletePassword deletes a message that is, or may be, a password.
+func (b *Bot) deletePassword(ctx context.Context, room, user, eventID string) {
+	if err := b.mx.Redact(ctx, b.id, room, eventID); err != nil {
+		b.log.Warn().Err(err).Str("user", user).Msg("bot: redacting the password failed")
+		b.say(ctx, room, "⚠️ I couldn't delete your password message; delete it yourself, please.")
+	}
 }
 
 // OnMessage: a text message in a room the bot is in.
 func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string) {
-	if sender == b.id || !b.enabled() || b.logins.Room(sender) != room {
-		return // only the user's own room with the bot
-	}
-	if !loginAllowed(b.cfg.LoginsAllowed, sender) {
-		b.say(ctx, room, "You aren't allowed to log in on this bridge (any more); ask the administrator.")
-		return
+	if !b.Accepts(sender, room) {
+		return // only the user's own room with the bot (or where it asked for their password)
 	}
 	text = strings.TrimSpace(text)
+	cmd := strings.ToLower(text)
 	b.mu.Lock()
 	f := b.flows[sender]
 	if f != nil && f.step < 4 && time.Since(f.started) > loginFlowAge {
 		delete(b.flows, sender)
 		f = nil
 	}
+	step := 0
+	if f != nil {
+		step = f.step
+	}
+	justFailed := time.Since(b.refused[sender]) < loginFlowAge
 	b.mu.Unlock()
 
-	cmd := strings.ToLower(text)
-	if f != nil && f.step == 3 { // the password: whatever it is, it goes now
-		if err := b.mx.Redact(ctx, b.id, room, eventID); err != nil {
-			b.log.Warn().Err(err).Str("user", sender).Msg("bot: redacting the password failed")
-			b.say(ctx, room, "⚠️ I couldn't delete your password message; delete it yourself, please.")
+	// A password goes first of all, before anything can keep the bot from getting to it. It may
+	// also come when the login it was for is gone (it expired, or the bridge restarted), or while
+	// or after another one was tried
+	asked := b.logins.Asked(sender) == room
+	password := step == 3
+	stray := !password && !b.isCommand(cmd) && (asked || step == 4 || (step == 0 && justFailed))
+	if password || stray {
+		b.deletePassword(ctx, room, sender, eventID)
+	}
+	if password || (asked && (stray || cmd == "cancel" || cmd == "logout")) {
+		if err := b.logins.SetAsked(sender, ""); err != nil {
+			b.log.Warn().Err(err).Msg("bot: saving the logins file failed")
 		}
-		if cmd == "cancel" {
-			b.endFlow(sender)
-			b.say(ctx, room, "Login cancelled.")
-			return
-		}
+	}
+	if !loginAllowed(b.cfg.LoginsAllowed, sender) {
+		b.endFlow(sender)
+		b.say(ctx, room, "You aren't allowed to log in on this bridge (any more); ask the administrator.")
+		return
+	}
+	switch {
+	case password && cmd == "cancel":
+		b.endFlow(sender)
+		b.say(ctx, room, "Login cancelled.")
+		return
+	case password:
 		b.mu.Lock()
 		f.step = 4
 		b.mu.Unlock()
 		go b.register(sender, room, f, text)
+		return
+	case stray && step == 4:
+		b.say(ctx, room, "Registering; wait for the result. (I've deleted your message in case it was a password.)")
+		return
+	case stray && asked:
+		b.say(ctx, room, "That login has expired, so I've only deleted your message in case it was the password. Send login to start again.")
+		return
+	case stray:
+		b.say(ctx, room, "I've deleted your message in case it was a password. To try again, send login.")
+		return
+	case step == 4 && (cmd == "logout" || cmd == "relogin"):
+		b.say(ctx, room, "A login is registering; wait for the result.")
 		return
 	}
 	if word, number, _ := strings.Cut(cmd, " "); (word == "call-to" || word == "call") && b.callTo != nil {
@@ -196,9 +248,9 @@ func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string)
 		b.say(ctx, room, botHelp)
 		return
 	case "cancel":
-		if f != nil && f.step == 4 {
+		if step == 4 {
 			b.say(ctx, room, "The login is already registering; wait for the result.")
-		} else if f != nil {
+		} else if f != nil || asked {
 			b.endFlow(sender)
 			b.say(ctx, room, "Login cancelled.")
 		} else {
@@ -206,7 +258,7 @@ func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string)
 		}
 		return
 	case "login":
-		if f != nil && f.step == 4 {
+		if step == 4 {
 			b.say(ctx, room, "A login is registering already; wait for the result.")
 			return
 		}
@@ -220,7 +272,9 @@ func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string)
 		}
 		b.mu.Lock()
 		b.flows[sender] = &loginFlow{step: 1, started: time.Now()}
+		delete(b.refused, sender)
 		b.mu.Unlock()
+		_ = b.logins.SetAsked(sender, "")
 		b.say(ctx, room, "SIP server? For example:\n• pbx.example.com (port 5060, UDP)\n• pbx.example.com:5080 (another port)\n• pbx.example.com;transport=tcp (TCP, port 5060)\n• pbx.example.com;transport=tls (TLS, encrypted, port 5061)")
 		return
 	case "status":
@@ -246,7 +300,7 @@ func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string)
 		b.say(ctx, room, "I don't know that command.\n\n"+botHelp)
 		return
 	}
-	switch f.step {
+	switch step {
 	case 1:
 		server, transport, err := parseServer(text)
 		if err == nil {
@@ -262,15 +316,21 @@ func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string)
 		b.say(ctx, room, "Username (usually the extension)?")
 	case 2:
 		if text == "" || strings.ContainsAny(text, " \t@:;<>\"") {
-			b.say(ctx, room, "❌ That doesn't look like a SIP username.\nUsername? (or cancel)")
+			b.deletePassword(ctx, room, sender, eventID) // it may be the password, sent too early
+			b.say(ctx, room, "❌ That doesn't look like a SIP username. (I've deleted it in case it was your password.)\nUsername? (or cancel)")
+			return
+		}
+		// Noted before the question is out: whatever happens to this login, the answer is a password
+		if err := b.logins.SetAsked(sender, room); err != nil {
+			b.log.Err(err).Str("user", sender).Msg("bot: saving the logins file failed")
+			b.endFlow(sender)
+			b.say(ctx, room, "❌ The bridge can't store logins right now. Ask the administrator.")
 			return
 		}
 		b.mu.Lock()
 		f.username, f.step = text, 3
 		b.mu.Unlock()
 		b.say(ctx, room, "Password? (I delete your message as soon as I've read it)")
-	case 4:
-		b.say(ctx, room, "Registering; wait for the result.")
 	}
 }
 
@@ -336,7 +396,14 @@ func (b *Bot) register(user, room string, f *loginFlow, password string) {
 	cred, err := b.acc.Login(ctx, user, f.server, f.transport, f.username, password)
 	if err != nil {
 		b.log.Info().Str("user", user).Str("server", f.server).Err(err).Msg("bot: login failed")
-		b.say(ctx, room, "❌ Login failed: "+err.Error()+"\nNothing was stored. Send login to try again.")
+		b.mu.Lock()
+		b.refused[user] = time.Now()
+		b.mu.Unlock()
+		stays := "Nothing was stored."
+		if _, _, stored, _ := b.logins.Get(user); stored {
+			stays = "Your earlier login stays as it was."
+		}
+		b.say(ctx, room, "❌ Login failed: "+err.Error()+"\n"+stays+" Send login to try again.")
 		return
 	}
 	if err := b.logins.Put(user, f.server, f.transport, cred); err != nil {

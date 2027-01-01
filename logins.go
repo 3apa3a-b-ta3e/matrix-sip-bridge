@@ -29,6 +29,9 @@ type Logins struct {
 type loginFile struct {
 	Logins map[string]LoginRecord `json:"logins"`
 	Rooms  map[string]string      `json:"rooms"` // user -> their room with the bot
+	// Asked: user -> the room where the bot asked for their password and hasn't had it yet. Kept,
+	// so that a password sent after a restart, or much later, is still taken for one and deleted.
+	Asked map[string]string `json:"asked,omitempty"`
 }
 
 // LoginRecord is a login as stored. HA1 is encrypted: base64(nonce | AES-GCM ciphertext).
@@ -56,7 +59,7 @@ func LoadLogins(path, secret string) (*Logins, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Logins{path: path, aead: aead, f: loginFile{Logins: map[string]LoginRecord{}, Rooms: map[string]string{}}}
+	l := &Logins{path: path, aead: aead, f: loginFile{Logins: map[string]LoginRecord{}, Rooms: map[string]string{}, Asked: map[string]string{}}}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return l, nil
@@ -71,6 +74,9 @@ func LoadLogins(path, secret string) (*Logins, error) {
 	}
 	if l.f.Rooms == nil {
 		l.f.Rooms = map[string]string{}
+	}
+	if l.f.Asked == nil {
+		l.f.Asked = map[string]string{}
 	}
 	return l, nil
 }
@@ -162,6 +168,28 @@ func (l *Logins) SetRoom(user, room string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.f.Rooms[user] = room
+	return l.saveLocked()
+}
+
+// Asked is the room where the user was asked for a password that hasn't come yet ("" if none).
+func (l *Logins) Asked(user string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.f.Asked[user]
+}
+
+// SetAsked notes that room (room "": no longer).
+func (l *Logins) SetAsked(user, room string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f.Asked[user] == room {
+		return nil
+	}
+	if room == "" {
+		delete(l.f.Asked, user)
+	} else {
+		l.f.Asked[user] = room
+	}
 	return l.saveLocked()
 }
 

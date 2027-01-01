@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -303,4 +305,139 @@ func TestBotCallTo(t *testing.T) {
 	mx.wait(t, "room for @v:k +1 555 123-4567")
 	b.OnMessage(ctx, "!r:k", "@v:k", "$3", "call *43")
 	mx.wait(t, "room for @v:k *43")
+}
+
+// startLogin takes a login to the question for the password.
+func startLogin(t *testing.T, b *Bot, mx *fakeBotMatrix, username string) {
+	t.Helper()
+	ctx := context.Background()
+	b.OnInvite(ctx, "!r:k", "@v:k")
+	b.OnMessage(ctx, "!r:k", "@v:k", "$login", "login")
+	b.OnMessage(ctx, "!r:k", "@v:k", "$server", "192.168.1.20")
+	b.OnMessage(ctx, "!r:k", "@v:k", "$user", username)
+	mx.wait(t, "Password?")
+}
+
+func (f *fakeBotMatrix) deleted(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Contains(f.redacted, id)
+}
+
+func TestBotDeletesLatePasswords(t *testing.T) {
+	ctx := context.Background()
+	t.Run("expired", func(t *testing.T) {
+		b, mx, acc, _ := newTestBot(t)
+		startLogin(t, b, mx, "201")
+		b.mu.Lock()
+		b.flows["@v:k"].started = time.Now().Add(-loginFlowAge - time.Minute)
+		b.mu.Unlock()
+		b.OnMessage(ctx, "!r:k", "@v:k", "$1", "status") // a command isn't a password
+		if mx.deleted("$1") {
+			t.Fatal("deleted a command")
+		}
+		b.OnMessage(ctx, "!r:k", "@v:k", "$2", "s3cret")
+		mx.wait(t, "That login has expired")
+		if !mx.deleted("$2") || len(acc.logins) != 0 {
+			t.Fatalf("redacted %v, logins %v", mx.redacted, acc.logins)
+		}
+		b.OnMessage(ctx, "!r:k", "@v:k", "$3", "hello") // the password has come: no more guessing
+		if mx.deleted("$3") {
+			t.Fatal("deleted an ordinary message")
+		}
+	})
+	t.Run("restart", func(t *testing.T) {
+		b, mx, acc, logins := newTestBot(t)
+		startLogin(t, b, mx, "201")
+		again, err := LoadLogins(logins.path, "a-long-random-secret-for-tests")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2 := NewBot("@sip:k", b.cfg, mx, acc, again, zerolog.Nop())
+		b2.OnMessage(ctx, "!r:k", "@v:k", "$1", "s3cret")
+		if !mx.deleted("$1") {
+			t.Fatal("not deleted")
+		}
+	})
+	t.Run("another room since", func(t *testing.T) {
+		b, mx, acc, _ := newTestBot(t)
+		startLogin(t, b, mx, "201")
+		b.OnInvite(ctx, "!r2:k", "@v:k")
+		b.OnMessage(ctx, "!r:k", "@v:k", "$1", "s3cret")
+		mx.wait(t, "✅ Registered")
+		if !mx.deleted("$1") || acc.logins["@v:k"].Username != "201" {
+			t.Fatal("not deleted, or not used")
+		}
+	})
+	t.Run("too early", func(t *testing.T) {
+		b, mx, _, _ := newTestBot(t)
+		b.OnInvite(ctx, "!r:k", "@v:k")
+		b.OnMessage(ctx, "!r:k", "@v:k", "$1", "login")
+		b.OnMessage(ctx, "!r:k", "@v:k", "$2", "192.168.1.20")
+		b.OnMessage(ctx, "!r:k", "@v:k", "$3", "my pass word")
+		if !mx.deleted("$3") {
+			t.Fatal("not deleted")
+		}
+	})
+	t.Run("again after a failure", func(t *testing.T) {
+		b, mx, _, _ := newTestBot(t)
+		startLogin(t, b, mx, "201")
+		b.OnMessage(ctx, "!r:k", "@v:k", "$1", "wrong")
+		mx.wait(t, "Nothing was stored.")
+		eventually(t, "the login over", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.flows["@v:k"] == nil })
+		b.OnMessage(ctx, "!r:k", "@v:k", "$2", "s3cret")
+		mx.wait(t, "To try again, send login")
+		if !mx.deleted("$2") {
+			t.Fatal("not deleted")
+		}
+	})
+	t.Run("not allowed any more", func(t *testing.T) {
+		b, mx, _, _ := newTestBot(t)
+		startLogin(t, b, mx, "201")
+		b.cfg.LoginsAllowed = nil
+		b.OnMessage(ctx, "!r:k", "@v:k", "$1", "s3cret")
+		if !mx.deleted("$1") {
+			t.Fatal("not deleted")
+		}
+	})
+}
+
+// slowAccounts holds up logins until its gate opens.
+type slowAccounts struct {
+	*fakeAccounts
+	gate chan struct{}
+}
+
+func (s *slowAccounts) Login(ctx context.Context, user, server, transport, username, password string) (SIPCred, error) {
+	<-s.gate
+	return s.fakeAccounts.Login(ctx, user, server, transport, username, password)
+}
+
+func TestBotWhileRegistering(t *testing.T) {
+	b, mx, acc, logins := newTestBot(t)
+	ctx := context.Background()
+	startLogin(t, b, mx, "201")
+	b.OnMessage(ctx, "!r:k", "@v:k", "$1", "s3cret")
+	mx.wait(t, "✅ Registered")
+	eventually(t, "the login over", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.flows["@v:k"] == nil })
+
+	slow := &slowAccounts{acc, make(chan struct{})}
+	b.acc = slow
+	startLogin(t, b, mx, "301")
+	b.OnMessage(ctx, "!r:k", "@v:k", "$2", "typo")
+	for i, cmd := range []string{"logout", "relogin", "login", "cancel"} {
+		b.OnMessage(ctx, "!r:k", "@v:k", "$c"+strconv.Itoa(i), cmd)
+	}
+	if _, _, ok, _ := logins.Get("@v:k"); !ok || acc.logins["@v:k"].Username != "201" {
+		t.Fatal("the earlier login was touched")
+	}
+	b.OnMessage(ctx, "!r:k", "@v:k", "$3", "* s3cret") // the password, corrected
+	if !mx.deleted("$2") || !mx.deleted("$3") || mx.deleted("$c0") {
+		t.Fatalf("redacted %v", mx.redacted)
+	}
+	close(slow.gate)
+	mx.wait(t, "Your earlier login stays as it was.")
+	if rec, _, ok, _ := logins.Get("@v:k"); !ok || rec.Username != "201" {
+		t.Fatal("the earlier login is gone")
+	}
 }

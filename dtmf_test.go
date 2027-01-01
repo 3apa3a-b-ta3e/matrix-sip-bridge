@@ -90,7 +90,7 @@ func TestSIPDTMFCallOut(t *testing.T) {
 	if err := p.SendDTMF(ctx, "@u:k", "", "1"); err != errNoCall {
 		t.Fatalf("no call: %v", err)
 	}
-	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), sip.NewHeader("X-Matrix-User", "@u:k"), sip.NewHeader("Content-Type", "application/sdp"))
+	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), asked(p, "@u:k", "5551234"), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		t.Fatal(err)
 	}

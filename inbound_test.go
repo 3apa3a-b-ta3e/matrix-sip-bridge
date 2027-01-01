@@ -91,7 +91,7 @@ func TestInboundAnswered(t *testing.T) {
 	}
 
 	// The user joins the call: LiveKit dials the pickup number as the ghost
-	b.OnCallMember(context.Background(), room, "@u:k", map[string]any{"device_id": "D", "focus_active": map[string]any{}})
+	b.OnCallMember(context.Background(), room, "@u:k", joined)
 	var pickup string
 	eventually(t, "LiveKit dialling the pickup", func() bool {
 		lk.mu.Lock()
@@ -141,7 +141,7 @@ func TestInboundUserHangsUp(t *testing.T) {
 	b, mx, lk, a := newInboundBridge(t)
 	callIn(b, "ch1", "102", "201")
 	room := ringingRoom(t, b, mx, a, "ch1")
-	b.OnCallMember(context.Background(), room, "@u:k", map[string]any{"device_id": "D", "focus_active": map[string]any{}})
+	b.OnCallMember(context.Background(), room, "@u:k", joined)
 	eventually(t, "pickup dialled", func() bool { lk.mu.Lock(); defer lk.mu.Unlock(); return len(lk.dialled) == 1 })
 	lk.mu.Lock()
 	id := lk.dialled[0].To[5:]
@@ -152,7 +152,7 @@ func TestInboundUserHangsUp(t *testing.T) {
 	lk.answer <- nil
 	eventually(t, "bridged", func() bool { return a.has("bridge ch1,lk1") })
 
-	b.OnCallMember(context.Background(), room, "@u:k", map[string]any{})
+	b.OnCallMember(context.Background(), room, "@u:k", left)
 	eventually(t, "hung up", func() bool { return a.has("hangup ch1") && a.has("hangup lk1") })
 	if !mx.has("notice " + room + " Call with 201 ended") {
 		t.Fatalf("no end notice: %v", mx.log)
@@ -189,7 +189,7 @@ func TestInboundCallerGivesUp(t *testing.T) {
 	b, mx, _, a := newInboundBridge(t)
 	callIn(b, "ch1", "102", "201")
 	room := ringingRoom(t, b, mx, a, "ch1")
-	b.OnCallMember(context.Background(), room, "@u:k", map[string]any{}) // the user isn't in the call: no effect
+	b.OnCallMember(context.Background(), room, "@u:k", left) // the user isn't in the call: no effect
 	stasisEnd(b, "ch1")
 	eventually(t, "missed", func() bool { return mx.has("notice " + room + " Missed call from 201 (they hung up).") })
 	if a.has("continue ch1") || a.has("hangup ch1") {

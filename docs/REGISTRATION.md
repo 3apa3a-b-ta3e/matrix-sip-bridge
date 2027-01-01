@@ -71,20 +71,24 @@ PCMU or PCMA. If there's no common codec, the bridge answers `488 Not Acceptable
 ## Calls out
 
 1. The user starts a call in a phone room. `CreateSIPParticipant` to the bridge's trunk with
-   `sip_call_to = <number>`, the ghost's identity, and a header `X-Matrix-Extension` (the user's
-   extension, which names their account; only accepted from `sip.trunk_from`).
-2. livekit-sip's INVITE (offer O2) arrives at the bridge. It sends a new INVITE to the PBX for
+   `sip_call_to = <number>`, the ghost's identity, and a header `X-Matrix-Call`: a random name the
+   bridge made up for this one call.
+2. livekit-sip's INVITE (offer O2) arrives at the bridge, which takes it only from
+   `sip.trunk_from`, only with the name of a call it has just asked for, once, and only for that
+   call's number (else 403). The user, and so the account, come from the bridge's own request, not
+   from a header: reaching the bridge's SIP port, or LiveKit, isn't enough to place calls as
+   somebody. It sends a new INVITE to the PBX for
    `<number>@<pbx>`, **from the user's account**, with O2 as the offer, and answers the PBX's
    digest challenge with the account's credentials.
 3. Ringing goes back to livekit-sip as 180 (LiveKit plays its own dial tone in the call); the
    PBX's `200 OK` (answer A2) is passed on as livekit-sip's answer; a failure (busy, not found) as
-   its status code. Hang-ups and cancels as above.
+   its status code. Hang-ups and cancels as above; if livekit-sip doesn't end its leg within a few
+   seconds of being told to, the bridge hangs up both.
 4. **Early media** (0.8.0): a `183` with SDP (the carrier's ringback, "the number is busy",
    "out of coverage") answers livekit-sip's leg at once with that SDP, because livekit-sip plays
    nothing it receives before a 200. In Element the call shows as connected from then on, and the
    user hears the PBX. The PBX's leg stays unanswered until its own final response: a 200 is ACKed
-   (its media is expected to be the 183's, as a B2BUA like Asterisk keeps it; otherwise the bridge
-   logs it, since it sends no re-INVITE yet), a failure hangs livekit-sip's leg up, and hanging up
+   (if its media is somewhere else than the 183's, livekit-sip is told with a re-INVITE), a failure hangs livekit-sip's leg up, and hanging up
    in Element cancels the PBX's INVITE.
 5. **SRTP required** (0.8.0): over TLS the offer carries livekit-sip's keys as optional SRTP
    (RTP/AVP); a PBX that takes only RTP/SAVP answers 488, and the bridge places the call once more
@@ -92,6 +96,25 @@ PCMU or PCMA. If there's no common codec, the bridge answers `488 Not Acceptable
 
 The PBX sees an ordinary call from the user's extension: its caller ID, routes, recording and
 permissions apply as for a desk phone. No custom header or context on the PBX side.
+
+## Changes during a call
+
+Either side may send a re-INVITE or an UPDATE during a call. The audio flows directly between the
+PBX and livekit-sip, so what matters is whether the other side has to know:
+
+- **Session timers and other refreshes** (the same media as before, or an UPDATE without SDP): the
+  bridge answers `200 OK` itself, with the media the other side has.
+- **Hold and resume** (`sendonly`, `inactive`, or the address `0.0.0.0`): answered the same way, with
+  the direction mirrored. livekit-sip isn't told; it doesn't do hold. The PBX plays its music on
+  hold into the call if it's set to.
+- **A new address or port** (the PBX moves the audio, Asterisk's `direct_media`): the bridge sends a
+  re-INVITE with it to the other side first, and answers with the result.
+- **Another codec, other SRTP keys, or SRTP in a call without it:** `488 Not Acceptable Here`, and the
+  call goes on as it was (RFC 3261, 14.2). livekit-sip can't switch these during a call.
+
+One change at a time: while one is being negotiated, another gets `491 Request Pending`. If the `200`
+is never ACKed, the call is ended on both sides. A challenge (401/407) to the bridge's own
+re-INVITE, BYE or INFO is answered with the account's credentials.
 
 ## Registration
 
@@ -128,8 +151,12 @@ bot:  ✅ Registered as 201@pbx.example.com:5060 over UDP. Calls to it ring here
   makes its own unencrypted DM and leaves. Invited to a room with others in it, it makes its own DM
   (nobody else can be invited to it; encrypted when it can be). Messages anywhere else are
   ignored. `cancel` stops a login half-way; one left half-way is forgotten after 10 minutes.
-- A user whose account is in the config can't add a login; at most one login per user (a new
-  `login` replaces the old one once it works).
+- A user whose account is in the config can't add a login; at most one login per user. A new
+  `login` is tried next to the old one and replaces it only once it works: after a typo in the
+  password, the earlier login goes on as it was. Both are registered for a moment, so on a PBX that
+  allows one contact per account and doesn't replace it (Asterisk: `max_contacts=1` with
+  `remove_existing=no`), logging in to the *same* account another way (UDP to TLS, say) needs a
+  `logout` first.
 - `sips:host` or `;transport=tls`: TLS, port 5061 unless given (see "TLS" below).
 
 - `call-to <number>` (or `call`): finds or makes the user's phone room for that number, invites
@@ -145,7 +172,10 @@ bot:  ✅ Registered as 201@pbx.example.com:5060 over UDP. Calls to it ring here
 
 ## Credentials
 
-- The bot **redacts the password message** as soon as it has read it. In an unencrypted room, a
+- The bot **redacts the password message** as soon as it has read it, before doing anything with it.
+  That includes one that comes too late: after the login has expired, after a restart of the bridge in
+  between (that a password was asked for, and where, is stored), or as a second try after a failed
+  login. A message there that isn't a command is taken for the password. In an unencrypted room, a
   redacted event's text can stay in the homeserver's database for its redaction retention period
   (Synapse: 7 days by default), so this is good, not perfect. With `bot_encryption`, the DM is
   end-to-end encrypted and the homeserver never sees the password at all.
@@ -160,8 +190,8 @@ bot:  ✅ Registered as 201@pbx.example.com:5060 over UDP. Calls to it ring here
 - **Which SIP servers:** an allowlist of hosts and networks. Without one, any user could make the
   bridge connect to any host and port, including internal services next to it. Private addresses
   are refused unless listed.
-- **Calls out:** the PBX's own permissions for the account decide what may be dialled. The `outside`
-  limit of the ARI mode stays as an optional extra.
+- **Calls out:** the PBX's own permissions for the account decide what may be dialled; `dialling` and
+  `limits` (README, "What may be dialled") apply on top, also to users who logged in through the bot.
 
 ## Network
 
@@ -241,7 +271,7 @@ signalling is over TLS (keys in plain SIP would be readable by anyone on the pat
   RTP; a PBX that requires SRTP (RTP/SAVP) then gets 488.
 - The log says `srtp: true` for each call joined or answered with keys.
 - A PBX whose endpoint requires SRTP (`media_encryption=sdes` without optimistic) refuses the
-  optional offer of a call out (RTP/AVP); retrying as RTP/SAVP is an open question.
+  optional offer of a call out (RTP/AVP) with 488; the call is then placed again as RTP/SAVP.
 
 ## Config
 
@@ -253,7 +283,7 @@ pbx:
 sip:
   listen: 0.0.0.0:5070           # the bridge's SIP listener, UDP and TCP
   advertise: 203.0.113.10:5070   # in Contact and Via: an address the PBX and livekit-sip reach
-  trunk_from: [ "127.0.0.1" ]    # where livekit-sip's pickup INVITEs may come from
+  trunk_from: [ "127.0.0.1" ]    # where livekit-sip's INVITEs come from: addresses or networks (10.0.5.0/24)
   pickup_prefix: "pickup-"       # (default)
   expires: 300                   # registration lifetime asked for (default)
 livekit:
@@ -289,9 +319,14 @@ unreadable: users then log in again. Each address a login's server resolves to i
 address, so a name can't be pointed elsewhere later. A login of a user who is no longer in
 `logins_allowed` isn't restored at startup.
 
-What step 1 checks: an INVITE for an account is taken only from its server's addresses (the
-`server` host's DNS answers), a pickup INVITE only from `trunk_from`; anything else gets 403 or
-404.
+**`trunk_from`** should name livekit-sip and nothing else. Give its own address, not a whole network or
+an address others share: in Docker with a published port, connections from outside can arrive with
+the bridge network's gateway address, and listing that lets everyone in. Host names aren't taken;
+an entry that isn't an address or a network stops the bridge at start.
+
+What is checked: an INVITE for an account is taken only from its server's addresses (the `server`
+host's DNS answers; from elsewhere it gets the same 404 as an account that doesn't exist), one from
+livekit-sip only from `trunk_from` and only for a call the bridge has asked for ("Calls out").
 
 ## Steps
 
@@ -348,11 +383,8 @@ a VPN; a PJSIP extension with FreePBX's NAT handling (`rewrite_contact`, `force_
 
 ## Open questions
 
-- Re-INVITEs from the PBX (hold, codec changes, session timers): pass them through to the other
-  dialog, or answer them locally? Step 1 doesn't handle them yet: the first real-PBX test will show
-  which ones arrive.
-- PBXs that challenge INVITEs from the registered contact (some do): answer the challenge with the
-  account's credentials, as for REGISTER.
-- A PBX's 200 with other media than its early media (183): a re-INVITE to livekit-sip with the
-  new SDP (livekit-sip accepts re-INVITEs on the calls it placed).
+- "Changes during a call" is tested against fakes only. With a real PBX: a call longer than the
+  session timer (Asterisk: 1800 s), hold and resume from a desk phone, a transfer.
+- Codec changes during a call are refused, because livekit-sip can't follow them. A PBX that insists
+  would have to be given one codec only.
 - One bridge instance per SIP listener: running several needs the PBX to reach the right one.
