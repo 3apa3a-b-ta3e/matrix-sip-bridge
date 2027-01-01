@@ -2,6 +2,7 @@ name: Vulnerabilities
 
 # govulncheck: known vulnerabilities in code that the bridge really calls. Every Monday, and when the
 # dependencies change; not on every PR, as a new finding has nothing to do with the PR's change.
+# A finding in Go itself: raise go.mod's toolchain and the Go image in the Dockerfile together.
 on:
   schedule:
     - cron: "17 5 * * 1"

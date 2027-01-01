@@ -3,7 +3,7 @@
 # name the tag. The build runs vet and the tests, once, on the machine that builds; the binary is pure
 # Go and made there for each platform. Dependabot keeps the base images' digests up to date.
 ARG VERSION=0.13.0
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine3.24@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24@sha256:331a6c8bb44067c328e5bf9b1dece056b1583432ece8f14fd160166c12fc98ef AS build
 WORKDIR /src
 # The bot's encryption: mautrix's pure-Go olm (no cgo)
 ENV GOFLAGS=-tags=goolm CGO_ENABLED=0
