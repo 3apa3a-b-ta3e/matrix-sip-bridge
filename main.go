@@ -240,9 +240,12 @@ func main() {
 		cleaned := false
 		for {
 			err := as.BotIntent().EnsureRegistered(ctx)
-			if err == nil && !cleaned { // Synapse answers
-				cleaned = true
-				go b.CleanUpMemberships(ctx)
+			if err == nil && !cleaned {
+				// Asked for itself: EnsureRegistered may know from crypto.db that the bot is registered
+				if _, err = as.BotIntent().Whoami(ctx); err == nil { // Synapse answers
+					cleaned = true
+					go b.CleanUpMemberships(ctx)
+				}
 			}
 			if err == nil {
 				err = as.BotIntent().SetDisplayName(ctx, "SIP bridge bot")
