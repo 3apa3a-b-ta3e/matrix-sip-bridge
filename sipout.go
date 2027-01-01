@@ -33,7 +33,7 @@ import (
 type outCall struct {
 	callID string                     // DialRequest.CallID
 	lk     *sipgo.DialogServerSession // livekit-sip's leg (the bridge answered it)
-	user   string                     // the Matrix user it's for (DTMF finds it by this)
+	user   string                     // the Matrix user it's for
 	pbx    *sipgo.DialogClientSession // the PBX's leg, once it answered (nil before)
 	media  *media                     // both legs, for requests within them (nil before)
 	// pbxCallID: the PBX's leg's Call-ID, before it answered too

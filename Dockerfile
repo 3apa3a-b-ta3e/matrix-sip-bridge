@@ -1,7 +1,7 @@
 # matrix-sip-bridge: phone calls in Element through a FreePBX/Asterisk PBX (docs/DESIGN.md). The
 # image tag is VERSION below (.github/workflows/image.yml pushes each version once); deployments
 # name the tag. The build runs vet and the tests.
-ARG VERSION=0.11.0
+ARG VERSION=0.12.0
 FROM golang:1.26.11-alpine3.24 AS build
 WORKDIR /src
 # The bot's encryption: mautrix's pure-Go olm (no cgo)

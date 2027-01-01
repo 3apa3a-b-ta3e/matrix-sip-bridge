@@ -54,6 +54,16 @@ func pickleKey(secret string) []byte {
 // room state in it (the crypto needs encryption settings and members). Call it before the
 // appservice starts; start sets the device up once the homeserver answers.
 func openBotCrypto(ctx context.Context, as *appservice.AppService, path, secret string, log zerolog.Logger) (*botCrypto, error) {
+	// The bot's keys are in it (encrypted, but still nobody else's business). SQLite gives the files
+	// next to it the same permissions
+	if f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600); err != nil {
+		return nil, err
+	} else {
+		_ = f.Close()
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(path+suffix, 0o600) // older versions of the bridge let everyone read them
+	}
 	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)")
 	if err != nil {
 		return nil, err
