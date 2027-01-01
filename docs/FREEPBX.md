@@ -83,4 +83,5 @@ Priority: 1
 ```
 
 Write it to a temporary file and move it into `/var/spool/asterisk/outgoing/` (owned by the
-asterisk user). The first call from a number makes the DM and invites the user; the second rings.
+asterisk user). The first call from a number makes the DM and invites the user; the second rings. With
+double puppeting, the first one does too (README, "Ringing for the first call").
