@@ -120,7 +120,11 @@ re-INVITE, BYE or INFO is answered with the account's credentials.
 
 - REGISTER with digest auth (MD5; SHA-256 where the server asks for it), `Expires` 300 s by
   default; re-register at 80% of what the server granted; on failure, retry with backoff (5 s up to
-  5 min) and tell the user if it stays down for more than a minute.
+  5 min) and tell the user if it stays down for more than a minute. Registered again at once: when
+  the TCP or TLS connection was closed, and when the server stops or starts answering the keepalive
+  (OPTIONS from the account every 25 s, also while the registration is failing). `423` is answered
+  with the lifetime the server wants (up to a day). If the name server fails, the addresses last
+  known are used.
 - One registration per account, with a contact the PBX can reach (below). Several devices on one
   extension work if the PBX allows several contacts (FreePBX/Asterisk: `max_contacts`): then the
   desk phone and Element ring together and the first to answer takes the call.
@@ -248,8 +252,11 @@ only digits (`0-9 * # A-D`, spaces ignored, a comma pausing half a second; at mo
 the PBX as DTMF: one SIP INFO (`application/dtmf-relay`, `Signal=<digit>`, `Duration=250`) per
 digit in the call's dialog, each confirmed before the next. Asterisk takes them on any PJSIP
 endpoint (whatever its `dtmf_mode`) and plays them on as DTMF, so menus, voicemail PINs and IVRs
-work. The ghost answers "Sent: 1234#", or why not (no call up, the call out not answered yet, the
-PBX refused it). Other messages are left alone. The audio never passes the bridge, so RFC 4733
+work. The ghost answers "Sent 5 tones.", or why not (the call is over or not answered yet, the PBX
+refused it), and never repeats the digits. With `redact_digits: true` it also deletes the message
+with them, as it may be a PIN and the room isn't encrypted; in a room the user made, the ghost may
+not be allowed to, and says so. Other messages, edits, and digits while there is no call are left
+alone. The audio never passes the bridge, so RFC 4733
 events in the RTP aren't possible from here. Calls out during early media can't take digits yet
 (the PBX's dialog isn't answered); ARI mode doesn't send them.
 
@@ -306,6 +313,7 @@ servers_allowed:                      # where to: none means nowhere
   - 192.168.1.10                      # an address, or a network: 192.168.1.0/24
   - public                            # any host whose addresses are all public
 logins_path: /data/logins.json        # (default: next to state_path)
+redact_digits: false                  # true: digits typed during a call are deleted once sent ("DTMF")
 bot_encryption: true                  # the bot's DM end-to-end encrypted (see "Encryption")
 sip:
   tls_ca: /config/pbx-ca.pem          # TLS: CAs to trust besides the system's (optional)

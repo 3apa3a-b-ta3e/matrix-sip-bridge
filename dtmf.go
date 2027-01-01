@@ -21,9 +21,9 @@ const maxDTMF = 32
 
 var (
 	// errNoResponse: sipgo ended a transaction with neither a response nor an error
-	errNoResponse = errors.New("no response")
-	errNoCall     = errors.New("no call is up in this room")
-	errNotAnswerd = errors.New("the call isn't answered yet")
+	errNoResponse  = errors.New("no response")
+	errNoCall      = errors.New("the call is over")
+	errNotAnswered = errors.New("the call isn't answered yet")
 )
 
 // dtmfGap is the pause after each digit; a comma pauses dtmfPause.
@@ -58,14 +58,19 @@ func parseDTMF(body string) (digits string, ok bool) {
 	return b.String(), true
 }
 
-// DTMFSender sends DTMF into a call: a call in by the PBX's channel, a call out by the user.
+// DTMFSender sends DTMF into a call: a call in by the PBX's channel, a call out by its
+// DialRequest.CallID.
 type DTMFSender interface {
-	SendDTMF(ctx context.Context, user, channel, digits string) error
+	SendDTMF(ctx context.Context, channel, callID, digits string) error
 }
 
+// lateDigits: digits typed this soon after a call were probably meant for it.
+const lateDigits = time.Minute
+
 // OnMessage: a text message in a room. In a phone room, from its user, during a call, a message
-// of digits is sent to the PBX as DTMF; the ghost says what went, or why it didn't.
-func (b *Bridge) OnMessage(ctx context.Context, room, sender, body string) {
+// of digits is sent to the PBX as DTMF; the ghost says so, or why it wasn't. It doesn't repeat the
+// digits: they may be a PIN.
+func (b *Bridge) OnMessage(ctx context.Context, room, sender, eventID, body string) {
 	pr, ok := b.rooms.Get(room)
 	if !ok || sender != pr.User {
 		return
@@ -74,36 +79,56 @@ func (b *Bridge) OnMessage(ctx context.Context, room, sender, body string) {
 	if !ok {
 		return
 	}
-	ds, ok := b.pbx.(DTMFSender)
-	if !ok {
-		_ = b.mx.Notice(ctx, pr.Ghost, room, "Sending digits isn't possible with this PBX connection.")
-		return
-	}
 	b.mu.Lock()
 	c := b.calls[room]
-	var channel string
+	var channel, callID string
 	up := c != nil && c.state == connected
 	if up && c.inbound {
 		channel = c.channel
+	} else if up {
+		callID = c.id
 	}
+	ended, known := b.ended[room]
+	late := known && b.now().Sub(ended) < lateDigits
 	b.mu.Unlock()
+	ds, can := b.pbx.(DTMFSender)
+	var err error
+	switch {
+	case c == nil && !late:
+		return // an ordinary message: a number somebody wanted to write down
+	case c == nil:
+		err = errNoCall
+	case !up:
+		err = errNotAnswered
+	case !can:
+		err = errors.New("it isn't possible with this PBX connection")
+	default:
+		err = ds.SendDTMF(ctx, channel, callID, digits)
+	}
 	log := b.log.With().Str("room", room).Str("user", sender).Logger()
-	if !up {
-		_ = b.mx.Notice(ctx, pr.Ghost, room, fmt.Sprintf("Not sent (%s): %s", errNoCall, digits))
-		return
-	}
-	if err := ds.SendDTMF(ctx, pr.User, channel, digits); err != nil {
+	n := len(strings.ReplaceAll(digits, ",", ""))
+	var text string
+	if err != nil {
 		log.Warn().Err(err).Msg("DTMF not sent")
-		_ = b.mx.Notice(ctx, pr.Ghost, room, fmt.Sprintf("Not sent (%v): %s", err, digits))
-		return
+		text = fmt.Sprintf("Not sent: %v.", err)
+	} else {
+		log.Info().Int("digits", n).Msg("DTMF sent")
+		if text = fmt.Sprintf("Sent %d tones.", n); n == 1 {
+			text = "Sent 1 tone."
+		}
 	}
-	log.Info().Int("digits", len(strings.ReplaceAll(digits, ",", ""))).Msg("DTMF sent")
-	_ = b.mx.Notice(ctx, pr.Ghost, room, "Sent: "+digits)
+	if b.cfg.RedactDigits {
+		if rerr := b.mx.Redact(ctx, pr.Ghost, room, eventID); rerr != nil {
+			log.Warn().Err(rerr).Msg("deleting the digits failed")
+			text += " I couldn't delete your message: if it's a PIN, delete it yourself."
+		}
+	}
+	_ = b.mx.Notice(ctx, pr.Ghost, room, text)
 }
 
-// SendDTMF sends digits as SIP INFO in the PBX's dialog of the user's call: a call in by its
-// channel (the PBX's leg), a call out by the user (the one whose PBX leg is answered).
-func (p *sipPBX) SendDTMF(ctx context.Context, user, channel, digits string) error {
+// SendDTMF sends digits as SIP INFO in the PBX's dialog of a call: a call in by its channel (the
+// PBX's leg), a call out by its ID.
+func (p *sipPBX) SendDTMF(ctx context.Context, channel, callID, digits string) error {
 	var m *media
 	p.mu.Lock()
 	if channel != "" {
@@ -112,12 +137,12 @@ func (p *sipPBX) SendDTMF(ctx context.Context, user, channel, digits string) err
 		}
 	} else {
 		for _, oc := range p.outs {
-			if oc.user != user || oc.done {
+			if callID == "" || oc.callID != callID || oc.done {
 				continue
 			}
 			if oc.media == nil {
 				p.mu.Unlock()
-				return errNotAnswerd
+				return errNotAnswered
 			}
 			m = oc.media
 			break

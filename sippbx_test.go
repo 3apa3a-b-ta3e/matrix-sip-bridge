@@ -93,7 +93,17 @@ type fakeRegistrar struct {
 	sources    []string // where each REGISTER came from (a PBX behind NAT sends calls there)
 	users      map[string]string
 	keepalives []string // sources of OPTIONS
+	optionsBy  []string // whom they were from
+	refuse     int      // answer REGISTER with this status
+	silent     bool     // answer nothing
+	minExpires int      // answer 423 to less
+	grant      int      // the lifetime it grants (default 60)
 }
+
+func (r *fakeRegistrar) set(f func()) { r.mu.Lock(); f(); r.mu.Unlock() }
+
+// registrations is how many REGISTERs it has accepted.
+func (r *fakeRegistrar) registrations() int { r.mu.Lock(); defer r.mu.Unlock(); return len(r.contacts) }
 
 func (r *fakeRegistrar) serve(peer *sipPeer, user, password string) {
 	r.mu.Lock()
@@ -106,10 +116,34 @@ func (r *fakeRegistrar) serve(peer *sipPeer, user, password string) {
 	peer.srv.OnOptions(func(req *sip.Request, tx sip.ServerTransaction) {
 		r.mu.Lock()
 		r.keepalives = append(r.keepalives, req.Source())
+		r.optionsBy = append(r.optionsBy, req.From().Address.User)
+		silent := r.silent
 		r.mu.Unlock()
+		if silent {
+			return
+		}
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 200, "OK", nil))
 	})
 	peer.srv.OnRegister(func(req *sip.Request, tx sip.ServerTransaction) {
+		r.mu.Lock()
+		refuse, silent, minExpires, grant := r.refuse, r.silent, r.minExpires, r.grant
+		r.mu.Unlock()
+		if silent {
+			return
+		}
+		if refuse != 0 {
+			_ = tx.Respond(sip.NewResponseFromRequest(req, refuse, "Refused", nil))
+			return
+		}
+		if n, _ := strconv.Atoi(req.GetHeader("Expires").Value()); n > 0 && n < minExpires {
+			res := sip.NewResponseFromRequest(req, 423, "Interval Too Brief", nil)
+			res.AppendHeader(sip.NewHeader("Min-Expires", strconv.Itoa(minExpires)))
+			_ = tx.Respond(res)
+			return
+		}
+		if grant == 0 {
+			grant = 60
+		}
 		auth := req.GetHeader("Authorization")
 		if auth == nil {
 			res := sip.NewResponseFromRequest(req, 401, "Unauthorized", nil)
@@ -136,7 +170,7 @@ func (r *fakeRegistrar) serve(peer *sipPeer, user, password string) {
 		r.sources = append(r.sources, req.Source())
 		r.mu.Unlock()
 		res := sip.NewResponseFromRequest(req, 200, "OK", nil)
-		res.AppendHeader(sip.NewHeader("Contact", req.Contact().Value()+";expires=60"))
+		res.AppendHeader(sip.NewHeader("Contact", req.Contact().Value()+";expires="+strconv.Itoa(grant)))
 		_ = tx.Respond(res)
 	})
 }

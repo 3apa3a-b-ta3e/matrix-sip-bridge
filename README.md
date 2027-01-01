@@ -52,7 +52,7 @@ homeserver:
   url: http://synapse:8008          # client-server API
   domain: example.com
 appservice:
-  listen: 0.0.0.0:29350
+  listen: 0.0.0.0:29350             # address and port for the homeserver's events
   registration: /config/registration.yaml
 livekit:
   url: http://livekit:7880          # LiveKit's API
@@ -74,6 +74,7 @@ limits:                             # optional; these are the defaults
   max_per_hour: 60                  # calls out started in an hour, per user
   max_total: 0                      # calls at the same time, all users (0: no limit)
   max_minutes: 240                  # the length of a call, both ways
+redact_digits: false                # true: delete digits typed during a call once they are sent
 state_path: /data/rooms.json        # the phone rooms (keep /data on a volume)
 ```
 

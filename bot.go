@@ -129,7 +129,7 @@ func (b *Bot) OnInvite(ctx context.Context, room, user string) {
 			b.say(ctx, room, "I can only talk in a room with just the two of us, and making one failed. Ask the administrator.")
 			return
 		}
-		_ = b.logins.SetRoom(user, dm)
+		b.setRoom(user, dm)
 		why := "I can't read end-to-end encrypted messages here"
 		if n > 2 {
 			why = "logins need a room with just the two of us"
@@ -139,13 +139,19 @@ func (b *Bot) OnInvite(ctx context.Context, room, user string) {
 		log.Info().Str("dm", dm).Msg("bot: made a DM")
 		return
 	}
-	_ = b.logins.SetRoom(user, room)
+	b.setRoom(user, room)
 	privacy := "This room isn't end-to-end encrypted: I delete your password message as soon as I've read it."
 	if enc {
 		privacy = "This room is end-to-end encrypted; I still delete your password message as soon as I've read it."
 	}
 	b.say(ctx, room, "Hi! I connect your SIP (phone) account to Matrix, so calls to it ring here and you can call out from Element.\n\n"+botHelp+"\n\n"+privacy)
 	log.Info().Msg("bot: DM ready")
+}
+
+func (b *Bot) setRoom(user, room string) {
+	if err := b.logins.SetRoom(user, room); err != nil {
+		b.log.Err(err).Str("user", user).Msg("bot: saving the logins file failed: I won't know this room after a restart")
+	}
 }
 
 // Accepts: room is user's room with the bot (where their encrypted messages are worth decrypting).
@@ -274,7 +280,9 @@ func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string)
 		b.flows[sender] = &loginFlow{step: 1, started: time.Now()}
 		delete(b.refused, sender)
 		b.mu.Unlock()
-		_ = b.logins.SetAsked(sender, "")
+		if err := b.logins.SetAsked(sender, ""); err != nil {
+			b.log.Warn().Err(err).Msg("bot: saving the logins file failed")
+		}
 		b.say(ctx, room, "SIP server? For example:\n• pbx.example.com (port 5060, UDP)\n• pbx.example.com:5080 (another port)\n• pbx.example.com;transport=tcp (TCP, port 5060)\n• pbx.example.com;transport=tls (TLS, encrypted, port 5061)")
 		return
 	case "status":
@@ -284,9 +292,12 @@ func (b *Bot) OnMessage(ctx context.Context, room, sender, eventID, text string)
 		b.endFlow(sender)
 		had := b.acc.Logout(sender)
 		_, _, stored, _ := b.logins.Get(sender)
-		_ = b.logins.Delete(sender)
+		err := b.logins.Delete(sender)
 		b.clearFailed(sender)
-		if had || stored {
+		if err != nil {
+			b.log.Err(err).Str("user", sender).Msg("bot: saving the logins file failed: a login that was logged out is still in it")
+			b.say(ctx, room, "⚠️ Your account is unregistered, but I couldn't delete your credentials from the disk. Ask the administrator.")
+		} else if had || stored {
 			b.say(ctx, room, "Logged out: unregistered, and your credentials are forgotten.")
 		} else {
 			b.say(ctx, room, "You aren't logged in.")

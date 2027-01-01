@@ -84,7 +84,8 @@ framework is for message bridges; this one carries calls and a few notices.
   log too ("Call with … ended after 0:30", "Missed call from …").
 - **Unencrypted, and kept that way:** the ghost creates it (`private_chat`, `is_direct`); power
   levels give the user 50 and `m.room.encryption` 100. If the user starts a DM with a ghost that is
-  encrypted, the ghost makes an unencrypted room instead, invites the user, and leaves.
+  encrypted, the ghost makes an unencrypted room instead, invites the user, and leaves. The same
+  happens if encryption is turned on later in a room the user made.
 - Call membership events (`org.matrix.msc3401.call.member`, `org.matrix.msc4143.rtc.member`) at
   power 0, so the user can always start a call.
 - **DMs matter for ringing:** Element X shows its full-screen incoming call only in direct rooms

@@ -177,7 +177,7 @@ func (b *Bridge) missed(c *call, why string) {
 		b.mu.Unlock()
 		return
 	}
-	delete(b.calls, c.room)
+	b.dropLocked(c)
 	b.forgetChannelsLocked(c)
 	b.mu.Unlock()
 	c.cancel()

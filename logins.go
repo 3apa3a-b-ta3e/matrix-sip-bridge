@@ -6,21 +6,19 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 )
 
 // Logins keeps what the bot's logins need across restarts (docs/REGISTRATION.md, "Credentials"):
 // per user the server, transport, username, realm, algorithm and HA1, HA1 encrypted with a key
 // derived from SIPBRIDGE_CREDENTIALS_KEY (AES-GCM, the user ID as additional data, so a record
-// can't be moved to another user); and each user's room with the bot. A JSON file, 0600.
+// can't be moved to another user); and each user's room with the bot. A JSON file (statefile.go).
 type Logins struct {
 	path string
 	aead cipher.AEAD
+	// Damaged: the file couldn't be read, and its backup was used (nil: all was well)
+	Damaged error
 
 	mu sync.Mutex
 	f  loginFile
@@ -59,16 +57,11 @@ func LoadLogins(path, secret string) (*Logins, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Logins{path: path, aead: aead, f: loginFile{Logins: map[string]LoginRecord{}, Rooms: map[string]string{}, Asked: map[string]string{}}}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return l, nil
-	} else if err != nil {
+	f, damaged, err := readStateFile[loginFile](path)
+	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(data, &l.f); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
+	l := &Logins{path: path, aead: aead, Damaged: damaged, f: f}
 	if l.f.Logins == nil {
 		l.f.Logins = map[string]LoginRecord{}
 	}
@@ -154,7 +147,7 @@ func (l *Logins) Delete(user string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.f.Logins, user)
-	return l.saveLocked()
+	return writeStateFile(l.path, l.f, false) // forgotten: not in the backup either
 }
 
 // Room is the user's room with the bot ("" if none).
@@ -193,17 +186,4 @@ func (l *Logins) SetAsked(user, room string) error {
 	return l.saveLocked()
 }
 
-func (l *Logins) saveLocked() error {
-	data, err := json.MarshalIndent(l.f, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
-		return err
-	}
-	tmp := l.path + ".new"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, l.path)
-}
+func (l *Logins) saveLocked() error { return writeStateFile(l.path, l.f, true) }

@@ -1,11 +1,7 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
 	"maps"
-	"os"
-	"path/filepath"
 	"sync"
 )
 
@@ -15,22 +11,25 @@ type PhoneRoom struct {
 	User  string `json:"user"`
 }
 
-// Rooms are the phone rooms, kept in a small JSON file (a database comes in a later milestone).
+// Rooms are the phone rooms, kept in a small JSON file (statefile.go).
 type Rooms struct {
 	path string
-	mu   sync.Mutex
-	m    map[string]PhoneRoom
+	// Damaged: the file couldn't be read, and its backup was used (nil: all was well)
+	Damaged error
+	mu      sync.Mutex
+	m       map[string]PhoneRoom
 }
 
 func LoadRooms(path string) (*Rooms, error) {
-	r := &Rooms{path: path, m: map[string]PhoneRoom{}}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return r, nil
-	} else if err != nil {
+	m, damaged, err := readStateFile[map[string]PhoneRoom](path)
+	if err != nil {
 		return nil, err
 	}
-	return r, json.Unmarshal(data, &r.m)
+	r := &Rooms{path: path, Damaged: damaged, m: m}
+	if r.m == nil { // no file, or one that says null
+		r.m = map[string]PhoneRoom{}
+	}
+	return r, nil
 }
 
 func (r *Rooms) Get(roomID string) (PhoneRoom, bool) {
@@ -73,17 +72,4 @@ func (r *Rooms) Delete(roomID string) error {
 	return r.saveLocked()
 }
 
-func (r *Rooms) saveLocked() error {
-	data, err := json.MarshalIndent(r.m, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
-		return err
-	}
-	tmp := r.path + ".new"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, r.path)
-}
+func (r *Rooms) saveLocked() error { return writeStateFile(r.path, r.m, true) }
