@@ -12,7 +12,7 @@ import (
 func TestMetricsResults(t *testing.T) {
 	for msg, want := range map[string]string{"sip status: 486: Busy Here": resultBusy, "sip status: 480": resultNoAnswer, "sip status: 404": resultNotFound,
 		"sip status: 403": resultRefused, "twirp error": resultFailed} {
-		if got := resultOf(errors.New(msg)); got != want {
+		if _, got := whyNot(errors.New(msg)); got != want {
 			t.Errorf("%s: %s, want %s", msg, got, want)
 		}
 	}

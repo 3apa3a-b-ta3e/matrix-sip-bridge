@@ -61,11 +61,12 @@ func TestMatrixRequests(t *testing.T) {
 		t.Errorf("membership: %q %v", ms, err)
 	}
 
-	id, err := m.SetMembership(ctx, ghost, room, MembershipContent(room, ghost, ghostDevice, "https://rtc", membershipExpiresMS))
+	id, err := m.SetMembership(ctx, ghost, room, MembershipContent(room, ghost, ghostDevice, "https://rtc", time.Hour, time.Time{}))
 	must("call membership", err, ghost, "state/"+callMemberType+"/"+MembershipStateKey(ghost, ghostDevice))
 	if in, err := m.InCall(ctx, ghost, room); !in || err != nil {
 		t.Errorf("in a call: %v %v", in, err)
 	}
+	must("missed call", m.Tell(ctx, ghost, room, user, "Missed"), ghost, "send/m.room.message", `"m.text"`, `"m.mentions":{"user_ids":["`+user)
 	_, err = m.Notify(ctx, ghost, room, user, id, 30*time.Second)
 	must("ring", err, ghost, "send/org.matrix.msc4075.rtc.notification", `"ring"`, `"lifetime":30000`, id, user)
 

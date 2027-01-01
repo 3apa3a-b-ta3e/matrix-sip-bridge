@@ -151,7 +151,7 @@ func TestCallerGoneDuringSetup(t *testing.T) {
 	stasisEnd(b, "ch1")
 	eventually(t, "the hang-up noted", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.channels["ch1"] == nil })
 	close(sm.createGate)
-	eventually(t, "missed call", func() bool { return mx.has("notice !new:k Missed call from 201 (they hung up).") })
+	eventually(t, "missed call", func() bool { return mx.has("tell !new:k @u:k Missed call from 201 (they hung up).") })
 	if mx.has("ring ") || mx.has("membership set") || b.busy() != 0 || a.has("continue ch1") {
 		t.Fatalf("rang for a dead call: %v %v", mx.log, a.log)
 	}
@@ -168,7 +168,7 @@ func TestEndedWhilePublishing(t *testing.T) {
 		stasisEnd(b, "ch1")
 		eventually(t, "the call's end", func() bool { return b.busy() == 0 })
 		close(sm.memberGate)
-		eventually(t, "missed call", func() bool { return mx.has("notice !new:k Missed call from 201") })
+		eventually(t, "missed call", func() bool { return mx.has("tell !new:k @u:k Missed call from 201") })
 		time.Sleep(20 * time.Millisecond)
 		if mx.lastMembership() != "clear" || mx.has("ring ") {
 			t.Fatalf("log %v", mx.log)
@@ -310,7 +310,7 @@ func TestShutdown(t *testing.T) {
 		t.Fatalf("calls left: %d", b.busy())
 	}
 	if !mx.has("notice !r:k Call with 102 ended after 0:00 (the bridge is restarting).") ||
-		!mx.has("notice "+room+" Missed call from 201 (the bridge is restarting).") || !a.has("continue ch1") || len(lk.removed) == 0 {
+		!mx.has("tell "+room+" @u:k Missed call from 201 (the bridge is restarting).") || !a.has("continue ch1") || len(lk.removed) == 0 {
 		t.Fatalf("log %v, %v", mx.log, a.log)
 	}
 	// Nothing new starts
@@ -364,7 +364,7 @@ func TestSyncChannels(t *testing.T) {
 	// ch1 went while the connection was down; "stray" is from an earlier run; "brief" is a new
 	// call whose event is still on its way
 	b.SyncChannels(context.Background(), &fakeChannels{lists: []map[string]bool{{"stray": true, "brief": true}, {"stray": true}}})
-	eventually(t, "missed", func() bool { return mx.has("notice " + room + " Missed call from 201 (they hung up).") })
+	eventually(t, "missed", func() bool { return mx.has("tell " + room + " @u:k Missed call from 201 (they hung up).") })
 	if !a.has("hangup stray") || a.has("hangup brief") || a.has("hangup ch1") {
 		t.Fatalf("log %v", a.log)
 	}
