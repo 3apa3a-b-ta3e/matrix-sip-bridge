@@ -85,7 +85,7 @@ func (b *Bridge) incoming(c *call, ext, number, name string) {
 		log.Warn().Err(err).Msg("sending ringback failed")
 	}
 	dial, lp := number, anonymousGhost
-	if l, err := GhostLocalpart(number); err == nil {
+	if l, err := GhostLocalpart(b.cfg.number(number)); err == nil {
 		lp = l
 		dial, _ = DialString(lp) // as the ghost is named for calls out (no '+')
 	} else {
@@ -121,11 +121,12 @@ func (b *Bridge) incoming(c *call, ext, number, name string) {
 	if why != "" {
 		b.mu.Unlock()
 		log.Info().Str("why", why).Msg("not ringing: back to the dialplan")
+		b.metrics.ended(in, resultOfMissed(why))
 		back()
 		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Missed call from %s (%s).", who, why))
 		return
 	}
-	c.room, c.ghost, c.user, c.dial = room, ghost, user, who
+	c.room, c.ghost, c.user, c.dial, c.placed = room, ghost, user, who, b.now()
 	timer := time.AfterFunc(ring, func() { b.missed(c, "no answer") })
 	c.cancel = func() { timer.Stop() }
 	b.calls[room] = c
@@ -191,6 +192,7 @@ func (b *Bridge) missed(c *call, why string) {
 	b.unpublish(c)
 	_ = b.mx.Notice(ctx, c.ghost, c.room, fmt.Sprintf("Missed call from %s (%s).", c.dial, why))
 	b.log.Info().Str("room", c.room).Str("why", why).Msg("call in missed")
+	b.metrics.ended(in, resultOfMissed(why))
 }
 
 // answer: the user joined the ringing call. LiveKit dials the pickup number as the ghost.
@@ -259,6 +261,7 @@ func (b *Bridge) pickup(ch, id string) {
 		return
 	}
 	b.log.Info().Str("room", c.room).Str("from", c.dial).Msg("connected")
+	b.metrics.answered(in, b.now().Sub(c.placed))
 	go b.watch(c)
 }
 

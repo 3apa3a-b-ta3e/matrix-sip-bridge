@@ -293,7 +293,7 @@ func (p *sipPBX) hangUpEarly(oc *outCall, earlyDone <-chan error) {
 // answering the PBX's digest challenge (a login keeps HA1, not the password) with the same
 // INVITE again, the next CSeq and the answer. A nil session: the INVITE couldn't be sent.
 func (p *sipPBX) invitePBX(ctx context.Context, a *sipAccount, oc *outCall, number string, body []byte, opts sipgo.AnswerOptions) (*sipgo.DialogClientSession, error) {
-	to := sip.Uri{Scheme: "sip", User: number, Host: a.host, Port: a.port}
+	to := a.uri(number)
 	if a.transport != "udp" {
 		to.UriParams = sip.NewParams()
 		to.UriParams.Add("transport", a.transport)
@@ -303,7 +303,7 @@ func (p *sipPBX) invitePBX(ctx context.Context, a *sipAccount, oc *outCall, numb
 	invite := sip.NewRequest(sip.INVITE, to)
 	invite.SetBody(body)
 	invite.SetTransport(strings.ToUpper(a.transport))
-	invite.SetDestination(a.destination()) // a login's checked address (see refreshServerIPs)
+	invite.SetDestination(a.destination()) // a login's checked address (see refreshServer)
 	callID := sip.CallIDHeader(uuid.NewString())
 	p.mu.Lock()
 	oc.pbxCallID = callID.Value()

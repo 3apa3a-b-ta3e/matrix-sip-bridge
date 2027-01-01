@@ -130,8 +130,37 @@ re-INVITE, BYE or INFO is answered with the account's credentials.
   desk phone and Element ring together and the first to answer takes the call.
 - Keepalive: an OPTIONS to the server every 25 s from the same socket (UDP) or over the same
   connection (TCP), which holds NAT mappings and the connection open (see "Network").
-- Transports: UDP, TCP, TLS. `host:port;transport=tcp` in the login, or SRV lookup when only a
-  host is given.
+- Transports: UDP, TCP, TLS. `host:port;transport=tcp` in the login.
+
+## The server
+
+- **With a port, or an address:** that one is used (`pbx.example.com:5080`, `192.168.1.10`).
+- **A host name without a port:** its SRV records, as providers publish them: `_sip._udp`, `_sip._tcp` or
+  `_sips._tcp` before the name, depending on the transport. Without records, the name itself and the
+  transport's usual port (5060; TLS 5061).
+- **Several addresses or targets** are tried in the records' order (priority, then weight). If one
+  doesn't answer or says `503`, the next is tried at once, and the one that took the registration is
+  used for the calls too, until it fails. Addresses are looked up again after 10 minutes.
+- **Over TLS**, a record counts only if its target is in the same domain as the name given
+  (`sip.example.com` for `example.com`). DNS answers can be forged, and the certificate is checked
+  against the target's name; otherwise a forged record could lead to a server with a valid certificate
+  of its own. If a provider's records point to another domain, give the target's name as the server.
+- **`servers_allowed`** is checked against all addresses found this way; one that isn't allowed refuses
+  the login.
+
+**Where calls in are taken from:** the addresses of the account's server (all of its targets), and the
+connection that the account registered over (TCP, TLS). A provider that sends calls from other
+addresses needs them in `sip.calls_from` (addresses or networks). A call from anywhere else gets the
+same `404` as one for an account that doesn't exist, and the first time the bot tells the user of a
+login, with the address, so that the administrator can add it.
+
+## The caller's number
+
+It is taken from `P-Asserted-Identity` if there is one with a number, else from `Remote-Party-ID`
+(the calling party's), else from `From`. If the caller asked for privacy (`Privacy: id`, `user` or
+`header`, or `privacy=full` in `Remote-Party-ID`), the call comes from "Unknown number", whatever the
+other headers say. Only headers of calls from the account's own server are looked at. `number_rules`
+(README, "How numbers are written") then rewrites it.
 
 ## Logging in through the bot
 
@@ -293,6 +322,7 @@ sip:
   trunk_from: [ "127.0.0.1" ]    # where livekit-sip's INVITEs come from: addresses or networks (10.0.5.0/24)
   pickup_prefix: "pickup-"       # (default)
   expires: 300                   # registration lifetime asked for (default)
+  calls_from: [ "203.0.113.0/24" ]   # optional: more addresses that calls in come from ("The server")
 livekit:
   outbound_trunk: bridge         # calls out: to the bridge, which places them from the user's account
   pickup_trunk: bridge           # (default: outbound_trunk) an outbound trunk at sip.advertise
@@ -332,8 +362,8 @@ an address others share: in Docker with a published port, connections from outsi
 the bridge network's gateway address, and listing that lets everyone in. Host names aren't taken;
 an entry that isn't an address or a network stops the bridge at start.
 
-What is checked: an INVITE for an account is taken only from its server's addresses (the `server`
-host's DNS answers; from elsewhere it gets the same 404 as an account that doesn't exist), one from
+What is checked: an INVITE for an account is taken only from its server (see "The server"; from
+elsewhere it gets the same 404 as an account that doesn't exist), one from
 livekit-sip only from `trunk_from` and only for a call the bridge has asked for ("Calls out").
 
 ## Steps

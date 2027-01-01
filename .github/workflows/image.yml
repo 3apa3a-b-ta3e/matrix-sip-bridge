@@ -1,6 +1,6 @@
 name: Image
 
-# ghcr.io/<owner>/matrix-sip-bridge, amd64, tagged with the Dockerfile's VERSION and
+# ghcr.io/<owner>/matrix-sip-bridge, amd64 and arm64, tagged with the Dockerfile's VERSION and
 # latest. The build runs vet and the tests.
 #   pull request: built, not pushed
 #   push to main: pushed once per VERSION. If that tag exists already, nothing is pushed (a merge
@@ -67,7 +67,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: ${{ steps.exists.outputs.push == 'true' }}
           tags: |
             ${{ env.IMAGE }}:${{ steps.version.outputs.version }}

@@ -1,6 +1,6 @@
 name: CI
 
-# gofmt, go vet and the tests (with the race detector) on every PR and push to main.
+# gofmt, go vet, staticcheck and the tests (with the race detector) on every PR and push to main.
 on:
   push:
     branches: [main]
@@ -34,6 +34,9 @@ jobs:
 
       - name: go vet
         run: go vet ./...
+
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
       - name: go test -race
         run: go test -race -count=1 ./...

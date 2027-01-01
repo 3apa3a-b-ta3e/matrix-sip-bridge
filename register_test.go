@@ -137,17 +137,17 @@ func TestRegisterKeepsAddresses(t *testing.T) {
 		}
 	})
 	a := &sipAccount{host: "pbx.test", transport: "udp", port: 5060}
-	if err := p.refreshServerIPs(context.Background(), a); err != nil {
+	if err := p.refreshServer(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
 	broken = errors.New("no such host")
 	mu.Unlock()
 	a.resolved = time.Now().Add(-time.Hour)
-	if err := p.refreshServerIPs(context.Background(), a); err != nil {
+	if err := p.refreshServer(context.Background(), a); err != nil {
 		t.Fatalf("the last addresses would do: %v", err)
 	}
-	if err := p.refreshServerIPs(context.Background(), &sipAccount{host: "pbx.test"}); err == nil {
+	if err := p.refreshServer(context.Background(), &sipAccount{host: "pbx.test"}); err == nil {
 		t.Fatal("a name that was never found")
 	}
 }
