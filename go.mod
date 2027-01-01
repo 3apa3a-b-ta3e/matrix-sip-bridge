@@ -1,8 +1,8 @@
 module github.com/3apa3a-b-ta3e/matrix-sip-bridge
 
-go 1.26.8
+go 1.27.0
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	github.com/coder/websocket v1.8.17

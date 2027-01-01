@@ -105,6 +105,8 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
   - with the token of a double puppeting appservice (`SIPBRIDGE_DOUBLE_PUPPET_TOKEN`), the bridge accepts
     its invitations for the users, so the first call from a new number rings (README, "Ringing for the
     first call"). Without it, nothing changes.
+- **0.15.1** (tried on the same bench): Go 1.27, Alpine 3.25 and newer libraries; Go 1.27 is needed to
+  build it. Nothing to change when upgrading.
 
 ## Code map
 
