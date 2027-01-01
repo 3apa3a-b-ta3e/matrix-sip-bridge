@@ -182,6 +182,14 @@ func (m asMatrix) Notice(ctx context.Context, ghost, room, text string) error {
 	return err
 }
 
+// Tell sends a message that mentions the user. Unlike notices, which the default push rules mute, clients
+// notify them of it.
+func (m asMatrix) Tell(ctx context.Context, ghost, room, user, text string) error {
+	_, err := m.intent(ghost).SendMessageEvent(ctx, id.RoomID(room), event.EventMessage, &event.MessageEventContent{
+		MsgType: event.MsgText, Body: text, Mentions: &event.Mentions{UserIDs: []id.UserID{id.UserID(user)}}})
+	return err
+}
+
 // queryHandler answers Synapse's "does this user exist?" for ghosts, so a DM with
 // @sip_<number> can be started from any client.
 type queryHandler struct{ as *appservice.AppService }

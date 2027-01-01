@@ -182,7 +182,7 @@ func TestInboundNoAnswer(t *testing.T) {
 	room := ringingRoom(t, b, mx, a, "ch1")
 	eventually(t, "handed back", func() bool { return a.has("continue ch1") })
 	// the notice follows the hand-back
-	eventually(t, "missed", func() bool { return mx.has("notice " + room + " Missed call from 201 (no answer).") })
+	eventually(t, "missed", func() bool { return mx.has("tell " + room + " @u:k Missed call from 201 (no answer).") })
 }
 
 func TestInboundCallerGivesUp(t *testing.T) {
@@ -191,7 +191,7 @@ func TestInboundCallerGivesUp(t *testing.T) {
 	room := ringingRoom(t, b, mx, a, "ch1")
 	b.OnCallMember(context.Background(), room, "@u:k", left) // the user isn't in the call: no effect
 	stasisEnd(b, "ch1")
-	eventually(t, "missed", func() bool { return mx.has("notice " + room + " Missed call from 201 (they hung up).") })
+	eventually(t, "missed", func() bool { return mx.has("tell " + room + " @u:k Missed call from 201 (they hung up).") })
 	if a.has("continue ch1") || a.has("hangup ch1") {
 		t.Fatalf("touched a gone channel: %v", a.log)
 	}
@@ -206,7 +206,7 @@ func TestInboundUnknownExtensionAndBusy(t *testing.T) {
 	room := ringingRoom(t, b, mx, a, "ch1")
 	callIn(b, "ch2", "102", "201") // same number again while ringing
 	eventually(t, "busy handed back", func() bool { return a.has("continue ch2") })
-	eventually(t, "missed", func() bool { return mx.has("notice " + room + " Missed call from 201 (you were in a call).") })
+	eventually(t, "missed", func() bool { return mx.has("tell " + room + " @u:k Missed call from 201 (you were in a call).") })
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.calls[room].channel != "ch1" {

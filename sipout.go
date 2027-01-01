@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -317,18 +316,15 @@ func (p *sipPBX) invitePBX(ctx context.Context, a *sipAccount, oc *outCall, numb
 	}
 	err = sess.WaitAnswer(ctx, opts)
 	if res := dialogResponse(err); res != nil && (res.StatusCode == 401 || res.StatusCode == 407) && ctx.Err() == nil {
-		chalName, authName := authHeaders(res.StatusCode)
 		a.mu.Lock()
 		cred := a.cred
 		a.mu.Unlock()
-		var value string
-		if chal := res.GetHeader(chalName); chal == nil {
-			err = fmt.Errorf("%d without %s", res.StatusCode, chalName)
-		} else if value, _, _, err = cred.authorize(chal.Value(), "INVITE", sess.InviteRequest.Recipient.Addr()); err == nil {
+		var answer sip.Header
+		if answer, _, _, err = cred.answerChallenge(res, "INVITE", sess.InviteRequest.Recipient.Addr()); err == nil {
 			again := sess.InviteRequest.Clone()
 			again.RemoveHeader("Via")
 			again.CSeq().SeqNo++
-			again.AppendHeader(sip.NewHeader(authName, value))
+			again.AppendHeader(answer)
 			var s2 *sipgo.DialogClientSession
 			if s2, err = p.dialogsFor(a).WriteInvite(ctx, again); err != nil {
 				return nil, err

@@ -79,7 +79,8 @@ type sipPBX struct {
 type sipLeg struct {
 	id       string
 	d        *sipgo.DialogServerSession
-	offer    []byte
+	offer    []byte        // empty: a late offer, the answer in the ACK has the PBX's audio
+	ackSDP   []byte        // that answer (sipPBX.mu held)
 	secure   bool          // the PBX's call in came over TLS: its SDP (and SRTP keys) was encrypted
 	answered bool          // a 2xx is being or was sent
 	pickup   bool          // livekit-sip's leg, not the PBX's
@@ -594,15 +595,10 @@ func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.Cal
 	if err == nil && (res.StatusCode == 401 || res.StatusCode == 407) {
 		// The bridge answers the challenge itself: a login keeps HA1, not the password, and
 		// sipgo's helpers want the password
-		chalName, authName := authHeaders(res.StatusCode)
-		chal := res.GetHeader(chalName)
-		if chal == nil {
-			return 0, fmt.Errorf("%d without %s", res.StatusCode, chalName)
-		}
 		a.mu.Lock()
 		cred := a.cred
 		a.mu.Unlock()
-		value, realm, algo, aerr := cred.authorize(chal.Value(), "REGISTER", req.Recipient.Addr())
+		answer, realm, algo, aerr := cred.answerChallenge(res, "REGISTER", req.Recipient.Addr())
 		a.mu.Lock()
 		a.realm, a.algo = realm, algo
 		a.mu.Unlock()
@@ -613,7 +609,7 @@ func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.Cal
 		req = req.Clone()
 		req.RemoveHeader("Via")
 		req.CSeq().SeqNo++
-		req.AppendHeader(sip.NewHeader(authName, value))
+		req.AppendHeader(answer)
 		res, err = cli.Do(rctx, req, sipgo.ClientRequestAddVia)
 		if err == nil && res == nil {
 			err = errNoResponse
@@ -740,12 +736,23 @@ func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		args = []string{"in", a.user}
 		secure = a.transport == "tls" && strings.EqualFold(req.Transport(), "TLS")
 	}
+	// A call that can't get any audio is refused before it rings. Without an offer, the PBX wants one
+	// from the bridge (late offer: lateOffer)
+	offer := req.Body()
+	if len(offer) > 0 || pickup {
+		offer = usableAudio(offer, secure || pickup)
+		if err := checkOffer(offer, secure || pickup); err != nil {
+			p.log.Warn().Err(err).Str("from", src).Strs("args", args).Msg("INVITE without audio the bridge could pass on: refused")
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 488, "Not Acceptable Here", nil))
+			return
+		}
+	}
 	d, err := p.dua.ReadInvite(req, tx)
 	if err != nil {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 400, err.Error(), nil))
 		return
 	}
-	leg := &sipLeg{id: d.ID, d: d, offer: req.Body(), secure: secure, pickup: pickup, account: account, final: make(chan struct{})}
+	leg := &sipLeg{id: d.ID, d: d, offer: offer, secure: secure, pickup: pickup, account: account, final: make(chan struct{})}
 	p.mu.Lock()
 	p.legs[leg.id] = leg
 	p.mu.Unlock()
@@ -789,6 +796,11 @@ func (p *sipPBX) onAck(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	if leg := p.legOf(req); leg != nil {
+		p.mu.Lock()
+		if len(leg.offer) == 0 && leg.ackSDP == nil {
+			leg.ackSDP = req.Body()
+		}
+		p.mu.Unlock()
 		_ = leg.d.ReadAck(req, tx)
 	}
 }
@@ -900,6 +912,9 @@ func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(a.offer) == 0 {
+		return p.lateOffer(a, b)
+	}
 	toA, toB, err := joinSDP(a.offer, b.offer, a.secure)
 	if err != nil {
 		_ = p.reject(a.id, 488, "Not Acceptable Here")
@@ -907,13 +922,7 @@ func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
 		return "", err
 	}
 	p.log.Info().Bool("srtp", joinedSRTP(toA)).Msg("call in joined")
-	m := newMedia(p.serverSide("PBX", a.d, a.account, toA, a.offer), p.serverSide("livekit-sip", b.d, nil, toB, b.offer), toA, p.log,
-		func() { // both legs, and the call logic hears of it
-			for _, leg := range []*sipLeg{a, b} {
-				_ = p.Hangup(context.Background(), leg.id)
-				p.ended(leg)
-			}
-		})
+	m := p.mediaIn(a, b, toA, a.offer, toB, toA)
 	p.mu.Lock()
 	a.answered, b.answered = true, true
 	a.media, b.media = m, m
@@ -936,6 +945,49 @@ func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+	}
+	return "sip:" + a.id, nil
+}
+
+// mediaIn is the media of a call in: what each leg was sent and sent itself, and the answer that settled
+// the codec and key.
+func (p *sipPBX) mediaIn(a, b *sipLeg, toA, fromA, toB, answer []byte) *media {
+	return newMedia(p.serverSide("PBX", a.d, a.account, toA, fromA), p.serverSide("livekit-sip", b.d, nil, toB, b.offer), answer, p.log,
+		func() { // both legs, and the call logic hears of it
+			for _, leg := range []*sipLeg{a, b} {
+				_ = p.Hangup(context.Background(), leg.id)
+				p.ended(leg)
+			}
+		})
+}
+
+// lateOffer answers a call in that came without an offer: the PBX gets livekit-sip's, as for a call out,
+// and livekit-sip then gets the answer that comes in the PBX's ACK. An error leaves hanging up to the
+// caller.
+func (p *sipPBX) lateOffer(a, b *sipLeg) (string, error) {
+	offer := offerToPBX(b.offer, a.secure)
+	p.mu.Lock()
+	a.answered = true
+	p.mu.Unlock()
+	defer a.finish()
+	if err := a.d.RespondSDP(offer); err != nil { // returns once ACKed
+		return "", err
+	}
+	p.mu.Lock()
+	answer := a.ackSDP
+	p.mu.Unlock()
+	if _, err := parseOffer(answer); err != nil {
+		return "", fmt.Errorf("the PBX's ACK to the bridge's offer: %w", err)
+	}
+	p.log.Info().Bool("srtp", joinedSRTP(answer)).Msg("call in without an offer joined")
+	m := p.mediaIn(a, b, offer, answer, answer, answer)
+	p.mu.Lock()
+	b.answered = true
+	a.media, b.media = m, m
+	p.mu.Unlock()
+	defer b.finish()
+	if err := b.d.RespondSDP(answer); err != nil {
+		return "", err
 	}
 	return "sip:" + a.id, nil
 }

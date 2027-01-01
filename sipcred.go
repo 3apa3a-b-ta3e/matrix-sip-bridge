@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/emiago/sipgo/sip"
 	"github.com/icholy/digest"
 )
 
@@ -66,6 +67,30 @@ func (c SIPCred) authorize(challenge, method, uri string) (value, realm, algorit
 		return "", realm, algorithm, err
 	}
 	return cred.String(), realm, algorithm, nil
+}
+
+// answerChallenge is the header that answers a 401 or 407, with the realm and algorithm it is for. A server
+// may offer several algorithms, each in a header of its own, with its favourite first (RFC 8760): the first
+// that the bridge has the credentials for is taken.
+func (c SIPCred) answerChallenge(res *sip.Response, method, uri string) (answer sip.Header, realm, algorithm string, err error) {
+	chalName, authName := authHeaders(res.StatusCode)
+	challenges := res.GetHeaders(chalName)
+	if len(challenges) == 0 {
+		return nil, "", "", fmt.Errorf("%d without %s", res.StatusCode, chalName)
+	}
+	// First those of which a login can keep the HA1, then whatever works with the password
+	for _, any := range []bool{false, true} {
+		for i, h := range challenges {
+			value, r, a, err2 := c.authorize(h.Value(), method, uri)
+			if i == 0 {
+				realm, algorithm, err = r, a, err2
+			}
+			if _, unusual := computeHA1("", "", "", a); err2 == nil && (any || unusual == nil) {
+				return sip.NewHeader(authName, value), r, a, nil
+			}
+		}
+	}
+	return nil, realm, algorithm, err
 }
 
 // withHA1: the same credential keeping HA1 instead of the password, for a realm and algorithm.

@@ -91,6 +91,16 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
   **When upgrading:** options the bridge doesn't know and values that make no sense now stop it: check
   the config with `-check-config` first. An account whose server is a name without a port now follows
   its SRV records, if there are any; give the port to go on as before.
+- **0.14.0** (not field-tested yet; tried on the same bench, except what is marked *):
+  - the ghost's call membership lasts an hour and is renewed during the call: a call of more than 4
+    hours no longer loses the phone in Element*, and a crash leaves it there for an hour at most;
+  - two first calls from a number at once share one phone room, of several rooms the newest is used, and
+    a second ghost in a phone room declines;
+  - SDP: late offers, answers with all of the offer's lines, offers with and without SRTP, calls
+    without usable audio refused before they ring; several digest challenges* (REGISTRATION.md);
+  - why a call out failed is taken from the SIP status that LiveKit gives, and the phone room no longer
+    gets internal error texts;
+  - missed calls notify the user.
 
 ## Code map
 

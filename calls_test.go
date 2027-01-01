@@ -8,10 +8,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/livekit/protocol/livekit"
 	"github.com/rs/zerolog"
+	"github.com/twitchtv/twirp"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 )
 
 type fakeMatrix struct {
@@ -21,6 +26,8 @@ type fakeMatrix struct {
 	members   map[string]string // room -> the user's membership (default join)
 	inCall    map[string]bool   // room -> the ghost's call membership is active
 	redactErr error
+	published []map[string]any // the memberships
+	creating  chan struct{}    // CreatePhoneRoom answers when it is closed
 }
 
 func (f *fakeMatrix) add(s string) { f.mu.Lock(); f.log = append(f.log, s); f.mu.Unlock() }
@@ -59,6 +66,9 @@ func (f *fakeMatrix) Membership(_ context.Context, g, r, u string) (string, erro
 }
 func (f *fakeMatrix) CreatePhoneRoom(_ context.Context, g, u string) (string, error) {
 	f.add("create " + u)
+	if f.creating != nil {
+		<-f.creating
+	}
 	return "!new:k", nil
 }
 func (f *fakeMatrix) SetMembership(_ context.Context, g, r string, c map[string]any) (string, error) {
@@ -66,6 +76,9 @@ func (f *fakeMatrix) SetMembership(_ context.Context, g, r string, c map[string]
 		f.add("membership clear " + r)
 	} else {
 		f.add("membership set " + r)
+		f.mu.Lock()
+		f.published = append(f.published, c)
+		f.mu.Unlock()
 	}
 	return "$member", nil
 }
@@ -79,6 +92,11 @@ func (f *fakeMatrix) EnsureGhost(_ context.Context, g, name string) error {
 }
 func (f *fakeMatrix) Notice(_ context.Context, g, r, text string) error {
 	f.add("notice " + r + " " + text)
+	return nil
+}
+
+func (f *fakeMatrix) Tell(_ context.Context, g, r, u, text string) error {
+	f.add("tell " + r + " " + u + " " + text)
 	return nil
 }
 
@@ -296,15 +314,80 @@ func TestEncryptedInvite(t *testing.T) {
 }
 
 func TestWhyNot(t *testing.T) {
-	for in, want := range map[error]string{
-		context.DeadlineExceeded:               "no answer.",
-		errors.New("sip status 480"):           "no answer.",
-		errors.New("sip status 404 Not Found"): "number not found.",
-		fmt.Errorf("x: %w", errors.New("odd")): "failed (x: odd).",
+	// As LiveKit's client library gives it
+	sip := func(code livekit.SIPStatusCode) error {
+		return fmt.Errorf("x: %w", (&livekit.SIPStatus{Code: code, Status: "!room486:k at 10.0.0.4"}).GRPCStatus().Err())
+	}
+	const unknown = "failed. Try again, or ask the administrator: the reason is in the bridge's log."
+	for _, c := range []struct {
+		err          error
+		text, result string
+	}{
+		{context.DeadlineExceeded, "no answer.", resultNoAnswer},
+		{fmt.Errorf("x: %w", twirp.NewError(twirp.Canceled, "sip request timed out")), "no answer.", resultNoAnswer},
+		{twirp.NewError(twirp.DeadlineExceeded, "request timed out"), "no answer.", resultNoAnswer},
+		{twirp.NewError(twirp.Canceled, "transaction failed to complete (0 intermediate responses)"), unknown, resultFailed},
+		{twirp.NewError(twirp.Unavailable, "no response from servers"), unknown, resultFailed},
+		{grpcstatus.Error(codes.Canceled, "sip request timed out"), "no answer.", resultNoAnswer},
+		{grpcstatus.Error(codes.Canceled, "service shutting down"), unknown, resultFailed},
+		{sip(480), "no answer.", resultNoAnswer},
+		{sip(487), "no answer.", resultNoAnswer},
+		{sip(486), "busy.", resultBusy},
+		{sip(600), "busy.", resultBusy},
+		{sip(603), "they declined the call.", resultDeclined},
+		{sip(404), "number not found.", resultNotFound},
+		{sip(403), "not allowed by the office phone system.", resultRefused},
+		{sip(488), "failed: the phone system and the bridge found no audio format they both know.", resultFailed},
+		{sip(503), "failed: the phone system can't place it now (SIP status 503).", resultFailed},
+		{sip(420), "failed (SIP status 420).", resultFailed},
+		{errors.New("INVITE failed: sip status: 486: Busy Here"), "busy.", resultBusy}, // as text only
+		{errors.New("sip status 404 Not Found"), "number not found.", resultNotFound},
+		// Numbers that aren't a status, and what is nobody's business in the room
+		{errors.New("twirp error: dial tcp 10.0.4.86:4804: i/o timeout"), unknown, resultFailed},
+		{errors.New("no room !404:k"), unknown, resultFailed},
 	} {
-		if got := whyNot(in); got != want {
-			t.Errorf("whyNot(%v) = %q, want %q", in, got, want)
+		if text, result := whyNot(c.err); text != c.text || result != c.result {
+			t.Errorf("whyNot(%v) = %q, %s; want %q, %s", c.err, text, result, c.text, c.result)
 		}
+	}
+}
+
+// The ghost's membership lasts as long as the call.
+func TestMembershipExtended(t *testing.T) {
+	b, mx, lk := newTestBridge(t)
+	start := time.Now()
+	var later atomic.Int64
+	b.now = func() time.Time { return start.Add(time.Duration(later.Load())) }
+	_ = b.rooms.Set("!r:k", PhoneRoom{Ghost: "@sip_102:k", User: "@u:k"})
+	lk.answer <- nil
+	b.OnCallMember(context.Background(), "!r:k", "@u:k", joined)
+	published := func(n int) func() bool {
+		return func() bool { mx.mu.Lock(); defer mx.mu.Unlock(); return len(mx.published) == n }
+	}
+	eventually(t, "connected", published(1))
+	first := mx.published[0]
+	if first["expires"] != time.Hour.Milliseconds() || first["created_ts"] != nil {
+		t.Errorf("the first one: %v", first)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if !published(1)() {
+		t.Error("published again at once")
+	}
+	for i, at := range []time.Duration{31 * time.Minute, 62 * time.Minute, 93 * time.Minute} {
+		later.Store(int64(at))
+		eventually(t, "extended", published(i+2))
+		if got := mx.published[i+1]; got["expires"] != (at+time.Hour).Milliseconds() || got["created_ts"] != start.UnixMilli() {
+			t.Errorf("after %s: %v", at, got)
+		}
+	}
+	lk.mu.Lock()
+	lk.present = false
+	lk.mu.Unlock()
+	eventually(t, "cleared", func() bool { return mx.has("membership clear !r:k") })
+	later.Store(int64(5 * time.Hour))
+	time.Sleep(50 * time.Millisecond)
+	if !published(4)() {
+		t.Error("published after the call")
 	}
 }
 

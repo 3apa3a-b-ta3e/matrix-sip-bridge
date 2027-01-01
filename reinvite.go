@@ -89,19 +89,14 @@ func (s *side) challenged(res *sip.Response, method sip.RequestMethod, uri strin
 	if s.account == nil || res == nil || (res.StatusCode != 401 && res.StatusCode != 407) {
 		return nil
 	}
-	chalName, authName := authHeaders(res.StatusCode)
-	chal := res.GetHeader(chalName)
-	if chal == nil {
-		return nil
-	}
 	s.account.mu.Lock()
 	cred := s.account.cred
 	s.account.mu.Unlock()
-	value, _, _, err := cred.authorize(chal.Value(), string(method), uri)
+	answer, _, _, err := cred.answerChallenge(res, string(method), uri)
 	if err != nil {
 		return nil
 	}
-	return sip.NewHeader(authName, value)
+	return answer
 }
 
 // send sends one request within the dialog, answering a challenge, and returns the final response
@@ -471,6 +466,7 @@ func (p *sipPBX) takeACK(req *sip.Request) bool {
 // change takes a side's new offer: the other side hears of a new address or port, and the answer
 // has the other side's media (between begin and done).
 func (m *media) change(from *side, offer []byte) (answer []byte, err error) {
+	offer = usableAudio(offer, m.suite != "")
 	n, err := parseOffer(offer)
 	if err != nil {
 		return nil, err
@@ -531,7 +527,7 @@ func (m *media) change(from *side, offer []byte) (answer []byte, err error) {
 		from.got = offer
 		from.mu.Unlock()
 	}
-	return nextSDP(sent, answer), nil
+	return nextSDP(sent, answerTo(offer, answer)), nil
 }
 
 // answered takes a side's answer to an offer of ours (in an ACK).

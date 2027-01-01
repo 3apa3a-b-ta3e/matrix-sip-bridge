@@ -123,7 +123,7 @@ func (b *Bridge) incoming(c *call, ext, number, name string) {
 		log.Info().Str("why", why).Msg("not ringing: back to the dialplan")
 		b.metrics.ended(in, resultOfMissed(why))
 		back()
-		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Missed call from %s (%s).", who, why))
+		_ = b.mx.Tell(ctx, ghost, room, user, fmt.Sprintf("Missed call from %s (%s).", who, why))
 		return
 	}
 	c.room, c.ghost, c.user, c.dial, c.placed = room, ghost, user, who, b.now()
@@ -160,6 +160,9 @@ func displayName(localpart, dial string) string {
 	return dial + " (phone)"
 }
 
+// declined: why a call in was missed if the user didn't want it.
+const declined = "declined"
+
 // OnDecline: the user declined a ringing call (Element's Decline on the ring notification).
 func (b *Bridge) OnDecline(room, sender, notification string) {
 	b.mu.Lock()
@@ -167,7 +170,7 @@ func (b *Bridge) OnDecline(room, sender, notification string) {
 	ok := c != nil && c.inbound && c.state == ringing && sender == c.user && notification == c.notification
 	b.mu.Unlock()
 	if ok {
-		b.missed(c, "declined")
+		b.missed(c, declined)
 	}
 }
 
@@ -190,7 +193,12 @@ func (b *Bridge) missed(c *call, why string) {
 		}
 	}
 	b.unpublish(c)
-	_ = b.mx.Notice(ctx, c.ghost, c.room, fmt.Sprintf("Missed call from %s (%s).", c.dial, why))
+	text := fmt.Sprintf("Missed call from %s (%s).", c.dial, why)
+	if why == declined { // no news to the user
+		_ = b.mx.Notice(ctx, c.ghost, c.room, text)
+	} else {
+		_ = b.mx.Tell(ctx, c.ghost, c.room, c.user, text)
+	}
 	b.log.Info().Str("room", c.room).Str("why", why).Msg("call in missed")
 	b.metrics.ended(in, resultOfMissed(why))
 }

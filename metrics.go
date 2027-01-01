@@ -102,27 +102,12 @@ func (m *metrics) finished(inbound bool, state callState, lasted time.Duration) 
 	m.ended(direction, result)
 }
 
-// resultOf is the result of a call out that wasn't answered.
-func resultOf(err error) string {
-	switch whyNot(err) {
-	case "no answer.":
-		return resultNoAnswer
-	case "busy.":
-		return resultBusy
-	case "number not found.":
-		return resultNotFound
-	case "not allowed by the office phone system.":
-		return resultRefused
-	}
-	return resultFailed
-}
-
 // resultOfMissed is the result of a call in that nobody answered, from what the user is told.
 func resultOfMissed(why string) string {
 	switch why {
 	case "no answer":
 		return resultNoAnswer
-	case "declined":
+	case declined:
 		return resultDeclined
 	case "they hung up":
 		return resultCancelled

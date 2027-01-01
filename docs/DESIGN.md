@@ -81,10 +81,13 @@ framework is for message bridges; this one carries calls and a few notices.
 ### Phone rooms
 
 - One DM per (Matrix user, number), reused for every call with that number; the room is the call
-  log too ("Call with … ended after 0:30", "Missed call from …").
+  log too ("Call with … ended after 0:30", "Missed call from …"). If there are several, the newest is
+  used. Missed calls are messages that mention the user, so that clients notify; the rest are notices.
+- A room belongs to one number: another ghost invited into it declines and says so.
 - **Unencrypted, and kept that way:** the ghost creates it (`private_chat`, `is_direct`); power
   levels give the user 50 and `m.room.encryption` 100. If the user starts a DM with a ghost that is
-  encrypted, the ghost makes an unencrypted room instead, invites the user, and leaves. The same
+  encrypted, the ghost makes an unencrypted room instead (or uses the one they have already), invites
+  the user, and leaves. The same
   happens if encryption is turned on later in a room the user made.
 - Call membership events (`org.matrix.msc3401.call.member`, `org.matrix.msc4143.rtc.member`) at
   power 0, so the user can always start a call.
@@ -96,7 +99,9 @@ framework is for message bridges; this one carries calls and a few notices.
 The ghost's membership is the legacy state event Element Call uses (state key
 `_<ghost>_SIPBRIDGE_m.call`, `foci_preferred` = the LiveKit service URL exactly as the homeserver
 advertises it), published while its phone leg is up or ringing and cleared (`{}`) on hang-up. A
-membership left behind by a crash is cleared at the next start, or expires after 4 hours. **Later:** a Synapse delayed leave event
+membership left behind by a crash is cleared at the next start, or expires within an hour: it lasts an
+hour and is published again every 30 minutes, with `created_ts` and a longer `expires`, like
+matrix-js-sdk does. **Later:** a Synapse delayed leave event
 (MSC4140), kept fresh while the call is up, so a crash clears it within a minute; **(to verify)**
 delayed events for appservice-masqueraded users.
 

@@ -283,3 +283,71 @@ func TestInvitesOnlyFromUsers(t *testing.T) {
 		t.Fatalf("no limit: %v", mx.log[len(mx.log)-2:])
 	}
 }
+
+// Two first calls from the same number at once share one phone room.
+func TestOnePhoneRoom(t *testing.T) {
+	b, mx, _ := newTestBridge(t)
+	mx.creating = make(chan struct{})
+	rooms := make(chan string, 4)
+	for range 4 {
+		go func() {
+			room, _, err := b.phoneRoom(context.Background(), "@sip_201:k", "@u:k", "201 (phone)")
+			if err != nil {
+				t.Error(err)
+			}
+			rooms <- room
+		}()
+	}
+	eventually(t, "one is being made", func() bool { return mx.has("create @u:k") })
+	// A call from another number doesn't wait for that one
+	_ = b.rooms.Set("!other:k", PhoneRoom{Ghost: "@sip_202:k", User: "@u:k"})
+	if room, created, err := b.phoneRoom(context.Background(), "@sip_202:k", "@u:k", "202 (phone)"); room != "!other:k" || created || err != nil {
+		t.Errorf("%s %v %v", room, created, err)
+	}
+	close(mx.creating)
+	for range 4 {
+		if room := <-rooms; room != "!new:k" {
+			t.Errorf("room %q", room)
+		}
+	}
+	made := 0
+	for _, l := range mx.log {
+		if l == "create @u:k" {
+			made++
+		}
+	}
+	if made != 1 || len(b.pairs) != 0 {
+		t.Errorf("%d rooms made, %d locks left", made, len(b.pairs))
+	}
+}
+
+// A room stays the one of its first number.
+func TestSecondGhostInvited(t *testing.T) {
+	ctx := context.Background()
+	b, mx, _ := newTestBridge(t)
+	b.OnInvite(ctx, "!r:k", "@sip_102:k", "@boss:k")
+	b.OnInvite(ctx, "!r:k", "@sip_103:k", "@boss:k")
+	if !mx.has("decline !r:k This room is for calls with 102 already. Start another one for 103.") {
+		t.Errorf("log %v", mx.log)
+	}
+	if pr, _ := b.rooms.Get("!r:k"); pr.Ghost != "@sip_102:k" || pr.Since == 0 {
+		t.Errorf("%+v", pr)
+	}
+	// Once the first one is gone, the room is free
+	mx.members = map[string]string{"!r:k": "leave"}
+	b.OnInvite(ctx, "!r:k", "@sip_103:k", "@boss:k")
+	if pr, _ := b.rooms.Get("!r:k"); pr.Ghost != "@sip_103:k" {
+		t.Errorf("%+v", pr)
+	}
+}
+
+// Inviting the ghost to an encrypted room doesn't make another phone room if there is one.
+func TestEncryptedInviteWithPhoneRoom(t *testing.T) {
+	b, mx, _ := newTestBridge(t)
+	_ = b.rooms.Set("!have:k", PhoneRoom{Ghost: "@sip_102:k", User: "@boss:k"})
+	mx.encrypted["!enc:k"] = true
+	b.OnInvite(context.Background(), "!enc:k", "@sip_102:k", "@boss:k")
+	if mx.has("create ") || !mx.has("leave !enc:k") || !mx.has("notice !enc:k Phone calls can't be end-to-end encrypted, so calls to 102 happen in a separate, unencrypted room: you have one already.\nhttps://matrix.to/#/!have:k") {
+		t.Errorf("log %v", mx.log)
+	}
+}

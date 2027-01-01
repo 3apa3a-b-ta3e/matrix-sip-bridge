@@ -8,12 +8,14 @@ Phone calls in Element (Element Call / MatrixRTC) through a FreePBX/Asterisk PBX
 
 - **Calls out:** start a DM with `@sip_<number>` (`@sip_star43` dials `*43`) and start a voice call
   there; in registration mode, `call-to <number>` to the bot makes that DM for you. The bridge has LiveKit dial the number through the PBX as the ghost, and Element Call plays
-  the phone as a normal call member. The PBX sees the Matrix user's office extension as the caller.
+  the phone as a normal call member. The PBX sees the Matrix user's office extension as the caller. If
+  nobody answers, the DM says why in plain words (busy, no answer, number not found); the details are in
+  the bridge's log.
 - **Calls in:** the PBX holds a call for a Matrix user's extension in an Asterisk Stasis app
   (ARI). The bridge rings the user in Element from the DM with the caller's number. When the user
   joins, LiveKit calls back into the PBX as the caller's ghost, and the bridge connects the two legs
   in Asterisk. Declined, unanswered or abandoned calls go back to the PBX's dialplan, and the DM
-  gets "Missed call from …".
+  gets "Missed call from …", which notifies the user.
 
 Two ways to reach the PBX: **ARI** (Asterisk holds calls in and the bridge drives it; FreePBX/Asterisk
 only, see below) and **registration** (the bridge registers each user's SIP account like a softphone

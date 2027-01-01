@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/utils/xtwirp"
 	"github.com/rs/zerolog"
 	"github.com/twitchtv/twirp"
 )
@@ -365,8 +366,13 @@ func TestLiveKitClient(t *testing.T) {
 		t.Fatalf("%d dials, the last %+v", len(lk.dials), last)
 	}
 	lk.failing = []error{twirp.NewError(twirp.Unavailable, "sip status: 486: Busy Here")}
-	if err := c.Dial(ctx, DialRequest{Room: "room", Identity: "ghost2", To: "1"}); err == nil || len(lk.dials) != 4 || whyNot(err) != "busy." {
+	if err := c.Dial(ctx, DialRequest{Room: "room", Identity: "ghost2", To: "1"}); err == nil || len(lk.dials) != 4 || sipStatus(err) != 486 {
 		t.Fatalf("busy isn't tried again: %v, %d dials", err, len(lk.dials))
+	}
+	// As LiveKit answers now: with the status on its own
+	lk.failing = []error{xtwirp.ToError((&livekit.SIPStatus{Code: 603, Status: "Decline"}).GRPCStatus().Err())}
+	if err := c.Dial(ctx, DialRequest{Room: "room", Identity: "ghost2", To: "1"}); err == nil || sipStatus(err) != 603 {
+		t.Fatalf("declined: %v", err)
 	}
 	if phone, others, err := c.Present(ctx, "room", "ghost"); !phone || others || err != nil {
 		t.Fatalf("%v %v %v", phone, others, err)
