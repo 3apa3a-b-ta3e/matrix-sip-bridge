@@ -355,3 +355,119 @@ func TestSDPEdits(t *testing.T) {
 		t.Error("direction not read")
 	}
 }
+
+// A call in without an offer: the PBX gets livekit-sip's, and livekit-sip the answer in the PBX's ACK.
+func TestLateOffer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pbx := newPeer(t, ctx, "pbx", func(p *sipPeer) { (&fakeRegistrar{}).serve(p, "201", "s3cret") })
+	toLK, acked := make(chan string, 4), make(chan struct{}, 4)
+	lk := newPeer(t, ctx, "livekit", func(p *sipPeer) { reinvited(p, lkOffer, toLK, acked) })
+	p, events := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
+	waitRegistered(t, p)
+	start := func() (in, out *sipgo.DialogClientSession, chIn, chLK string) {
+		t.Helper()
+		in, err := pbx.dc.Invite(ctx, bridgeURI(p, "201"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chIn = waitEvent(t, events, "StasisStart").Channel.ID
+		out, err = lk.dc.Invite(ctx, bridgeURI(p, "pickup-000042"), []byte(lkOffer), asked(p, "", "pickup-000042"), sip.NewHeader("Content-Type", "application/sdp"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in, out, chIn, waitEvent(t, events, "StasisStart").Channel.ID
+	}
+	ackWith := func(in *sipgo.DialogClientSession, sdp string) {
+		t.Helper()
+		if err := in.WaitAnswer(ctx, sipgo.AnswerOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		ack := sip.NewRequest(sip.ACK, in.InviteResponse.Contact().Address)
+		ack.SetBody([]byte(sdp))
+		if sdp != "" {
+			ack.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+		}
+		if err := in.WriteAck(ctx, ack); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	in, out, chIn, chLK := start()
+	bridged := make(chan error, 1)
+	go func() { _, err := p.Bridge(ctx, chIn, chLK); bridged <- err }()
+	ackWith(in, strings.Replace(pbxOffer, "RTP/AVP 8 0 9 101", "RTP/AVP 8 101", 1))
+	if err := out.WaitAnswer(ctx, sipgo.AnswerOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = out.Ack(ctx)
+	if err := <-bridged; err != nil {
+		t.Fatal(err)
+	}
+	if b := string(in.InviteResponse.Body()); !strings.Contains(b, "198.51.100.7") || mLines([]byte(b)) != "m=audio 10042 RTP/AVP 9 0 8 101" {
+		t.Errorf("the PBX was offered:\n%s", b)
+	}
+	if b := string(out.InviteResponse.Body()); !strings.Contains(b, "192.0.2.10") || mLines([]byte(b)) != "m=audio 14000 RTP/AVP 8 101" {
+		t.Errorf("livekit-sip was answered:\n%s", b)
+	}
+	// Changes work as in other calls
+	res := ask(t, in, in.InviteResponse.Contact().Address, sip.INVITE, movedTo(pbxOffer, "192.0.2.77", "15000"), "")
+	if b := res.Body(); res.StatusCode != 200 || mLines(b) != "m=audio 10042 RTP/AVP 8 101" {
+		t.Errorf("move: %d\n%s", res.StatusCode, b)
+	}
+	if b := received(t, "re-INVITE", toLK); !strings.Contains(b, "c=IN IP4 192.0.2.77") || !strings.Contains(b, "m=audio 15000 ") {
+		t.Errorf("livekit-sip got:\n%s", b)
+	}
+	if err := in.Bye(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ev := waitEvent(t, events, "StasisEnd"); ev.Channel.ID != chIn {
+		t.Errorf("StasisEnd for %s", ev.Channel.ID)
+	}
+	_ = p.Hangup(ctx, chLK)
+
+	// An ACK without an answer: no call, and both legs can be hung up
+	in, out, chIn, chLK = start()
+	go func() { _ = out.WaitAnswer(ctx, sipgo.AnswerOptions{}) }() // its refusal is ACKed
+	go func() { _, err := p.Bridge(ctx, chIn, chLK); bridged <- err }()
+	ackWith(in, "")
+	if err := <-bridged; err == nil {
+		t.Fatal("joined without an answer")
+	}
+	for len(pbx.byes) > 0 {
+		<-pbx.byes
+	}
+	if err := p.Hangup(ctx, chIn); err != nil {
+		t.Error(err)
+	}
+	if err := p.Hangup(ctx, chLK); err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-pbx.byes:
+	case <-time.After(5 * time.Second):
+		t.Error("the PBX got no BYE")
+	}
+}
+
+// A call in without audio the bridge could pass on is refused before it rings.
+func TestUnusableOffer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pbx := newPeer(t, ctx, "pbx", func(p *sipPeer) { (&fakeRegistrar{}).serve(p, "201", "s3cret") })
+	p, events := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
+	waitRegistered(t, p)
+	in, err := pbx.dc.Invite(ctx, bridgeURI(p, "201"), []byte(strings.Replace(pbxOffer, "RTP/AVP", "RTP/SAVP", 1)), sip.NewHeader("Content-Type", "application/sdp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = in.WaitAnswer(ctx, sipgo.AnswerOptions{})
+	if res := dialogResponse(err); res == nil || res.StatusCode != 488 {
+		t.Errorf("%v", err)
+	}
+	select {
+	case ev := <-events:
+		t.Errorf("rang all the same: %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+}

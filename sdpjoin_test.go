@@ -172,3 +172,74 @@ func TestOfferToPBX(t *testing.T) {
 		}
 	}
 }
+
+func mLines(sdp []byte) string {
+	var out []string
+	for l := range strings.Lines(string(sdp)) {
+		if strings.HasPrefix(l, "m=") {
+			out = append(out, strings.TrimSpace(l))
+		}
+	}
+	return strings.Join(out, "|")
+}
+
+// An answer has a line for each of the offer's, in the same order.
+func TestAnswerHasAllMedia(t *testing.T) {
+	const video = "m=video 15000 RTP/AVP 99\r\na=rtpmap:99 H264/90000\r\n"
+	head, audio, _ := strings.Cut(pbxOffer, "m=audio")
+	audio = "m=audio" + audio
+	secure := strings.NewReplacer("m=audio 14000 RTP/AVP", "m=audio 14002 RTP/SAVP", "a=ptime:20\r\n",
+		"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:cGJ4cGJ4cGJ4cGJ4cGJ4cGJ4cGJ4cGJ4cGJ4cGJ4\r\na=ptime:20\r\n").Replace(audio)
+	for _, c := range []struct{ name, offer, want string }{
+		{"audio", pbxOffer, "m=audio 10042 RTP/AVP 9 101"},
+		{"audio and video", pbxOffer + video, "m=audio 10042 RTP/AVP 9 101|m=video 0 RTP/AVP 99"},
+		{"video first", head + video + audio, "m=video 0 RTP/AVP 99|m=audio 10042 RTP/AVP 9 101"},
+		{"with and without SRTP", head + secure + audio, "m=audio 0 RTP/SAVP 8 0 9 101|m=audio 10042 RTP/AVP 9 101"},
+		{"a second audio", pbxOffer + "m=audio 14010 RTP/AVP 0\r\n", "m=audio 10042 RTP/AVP 9 101|m=audio 0 RTP/AVP 0"},
+		{"audio not used before", head + "m=audio 0 RTP/AVP 0\r\n" + audio, "m=audio 0 RTP/AVP 0|m=audio 10042 RTP/AVP 9 101"},
+	} {
+		offer := usableAudio([]byte(c.offer), false)
+		if err := checkOffer(offer, false); err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		toPBX, toLK, err := joinSDP(offer, []byte(lkOffer), false)
+		if err != nil || mLines(toPBX) != c.want || mLines(toLK) != "m=audio 14000 RTP/AVP 9 101" {
+			t.Errorf("%s: %v\n%s\n%s", c.name, err, mLines(toPBX), mLines(toLK))
+			continue
+		}
+		// What is sent later keeps the lines, and the audio's direction and address are the audio's
+		next := nextSDP(toPBX, withDirection(moveSDP(toPBX, "203.0.113.5", 20000), "sendonly"))
+		if m, err := parseOffer(next); err != nil || m.addr != "203.0.113.5" || m.port != 20000 || m.direction != "sendonly" ||
+			mLines(next) != strings.Replace(c.want, "10042", "20000", 1) {
+			t.Errorf("%s, moved: %v\n%s", c.name, err, next)
+		}
+	}
+	// Over TLS, the line with SRTP stays
+	if got := usableAudio([]byte(head+secure+audio), true); string(got) != head+secure+audio {
+		t.Errorf("changed:\n%s", got)
+	}
+}
+
+// Calls that can't get audio are told from those that may.
+func TestCheckOffer(t *testing.T) {
+	savp := strings.Replace(pbxOffer, "RTP/AVP", "RTP/SAVP", 1)
+	for _, c := range []struct {
+		name, offer string
+		srtp        bool
+		want        error
+	}{
+		{"fine", pbxOffer, false, nil},
+		{"SRTP over TLS", savp, true, nil},
+		{"SRTP otherwise", savp, false, errNoCommonCrypto},
+		{"only DTMF", strings.Replace(pbxOffer, "RTP/AVP 8 0 9 101", "RTP/AVP 101", 1), false, errNoCommonCodec},
+	} {
+		if err := checkOffer([]byte(c.offer), c.srtp); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+	for name, offer := range map[string]string{"nothing": "", "no SDP": "garbage", "no audio": strings.Replace(pbxOffer, "m=audio", "m=video", 1)} {
+		if checkOffer([]byte(offer), false) == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+}

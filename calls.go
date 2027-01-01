@@ -6,17 +6,27 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/livekit/protocol/livekit"
 	"github.com/rs/zerolog"
+	"github.com/twitchtv/twirp"
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+	"maunium.net/go/mautrix"
 )
 
 // The ghost's one device: its LiveKit identity is always <ghost>:SIPBRIDGE.
 const ghostDevice = "SIPBRIDGE"
 
-const membershipExpiresMS = 4 * 3600 * 1000
+// membershipLifetime: clients take the ghost for gone from the call this long after its membership was
+// published. It is published again halfway, so that it lasts as long as the call, and not much longer
+// if the bridge dies.
+const membershipLifetime = time.Hour
 
 // Matrix is what the bridge does on the Matrix side, as the ghosts.
 type Matrix interface {
@@ -35,6 +45,8 @@ type Matrix interface {
 	Notify(ctx context.Context, ghost, room, user, membershipEvent string, lifetime time.Duration) (string, error)
 	EnsureGhost(ctx context.Context, ghost, name string) error
 	Notice(ctx context.Context, ghost, room, text string) error
+	// Tell sends a message that notifies the user (notices don't)
+	Tell(ctx context.Context, ghost, room, user, text string) error
 	Redact(ctx context.Context, ghost, room, eventID string) error
 }
 
@@ -107,7 +119,8 @@ func newCallID() string {
 // and doesn't take down the next call's.
 type ghostMember struct {
 	mu    sync.Mutex
-	owner *call // whose call the published membership is for (nil: none published)
+	owner *call     // whose call the published membership is for (nil: none published)
+	since time.Time // when it was first published for that call
 }
 
 type Bridge struct {
@@ -133,6 +146,7 @@ type Bridge struct {
 	pickups    map[string]*call // calls in being answered, by pickup number
 	nextPickup int
 	members    map[string]*ghostMember    // by Matrix room
+	pairs      map[string]*pairLock       // by ghost and user, while their phone room is looked for
 	joined     map[string]map[string]bool // users' devices in the call (state keys), by Matrix room
 	recent     map[string][]time.Time     // when each user's calls out of the last hour started
 	ended      map[string]time.Time       // when the last call ended, by Matrix room
@@ -144,7 +158,7 @@ func NewBridge(cfg *Config, mx Matrix, lk LiveKit, rooms *Rooms, log zerolog.Log
 		pollEvery: 3 * time.Second, aloneFor: time.Minute, phoneGrace: 15 * time.Second,
 		calls: map[string]*call{}, channels: map[string]*call{},
 		pickups: map[string]*call{}, nextPickup: int(time.Now().UnixNano() % 1000000),
-		members: map[string]*ghostMember{}, joined: map[string]map[string]bool{}, recent: map[string][]time.Time{},
+		members: map[string]*ghostMember{}, pairs: map[string]*pairLock{}, joined: map[string]map[string]bool{}, recent: map[string][]time.Time{},
 		ended: map[string]time.Time{}}
 	b.metrics = newMetrics(func() int {
 		b.mu.Lock()
@@ -157,6 +171,9 @@ func NewBridge(cfg *Config, mx Matrix, lk LiveKit, rooms *Rooms, log zerolog.Log
 // saveRoom and forgetRoom keep the phone rooms. If the file can't be written, the bridge goes on with
 // what it has in memory; the log says that it will be lost at the next restart.
 func (b *Bridge) saveRoom(room string, pr PhoneRoom) {
+	if pr.Since == 0 {
+		pr.Since = b.now().Unix()
+	}
 	if err := b.rooms.Set(room, pr); err != nil {
 		b.log.Err(err).Str("room", room).Msg("saving the phone rooms failed: this one is forgotten at the next restart")
 	}
@@ -198,6 +215,14 @@ func (b *Bridge) OnInvite(ctx context.Context, room, ghost, inviter string) {
 	} else if b.rooms.Count(inviter) >= maxPhoneRooms {
 		why = fmt.Sprintf("You have %d phone rooms already, the most allowed. Leave some of them first.", maxPhoneRooms)
 	}
+	// A room is for one number: with a second ghost, a call there couldn't tell which one is meant
+	if pr, ok := b.rooms.Get(room); ok && why == "" && pr.Ghost != ghost {
+		m, err := b.mx.Membership(ctx, pr.Ghost, room, pr.Ghost)
+		if m == "join" || err != nil && !errors.Is(err, mautrix.MForbidden) { // forbidden: not in the room
+			other, _ := DialString(localpart(pr.Ghost))
+			why = fmt.Sprintf("This room is for calls with %s already. Start another one for %s.", other, dial)
+		}
+	}
 	if why != "" {
 		log.Info().Str("why", why).Msg("invitation declined")
 		if err := b.mx.Decline(ctx, ghost, room, why); err != nil {
@@ -215,16 +240,19 @@ func (b *Bridge) OnInvite(ctx context.Context, room, ghost, inviter string) {
 		return
 	}
 	if enc {
-		newRoom, err := b.mx.CreatePhoneRoom(ctx, ghost, inviter)
+		newRoom, created, err := b.phoneRoom(ctx, ghost, inviter, displayName(localpart(ghost), dial))
 		if err != nil {
 			log.Err(err).Msg("creating an unencrypted phone room failed")
 			_ = b.mx.Notice(ctx, ghost, room, "Phone calls can't be end-to-end encrypted, and making an unencrypted room for them failed. Ask the administrator.")
 			return
 		}
-		b.saveRoom(newRoom, PhoneRoom{Ghost: ghost, User: inviter})
-		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Phone calls can't be end-to-end encrypted, so calls to %s happen in a separate, unencrypted room: I've invited you to it.", dial))
+		where := "I've invited you to it."
+		if !created {
+			where = "you have one already.\n" + b.link(newRoom)
+		}
+		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Phone calls can't be end-to-end encrypted, so calls to %s happen in a separate, unencrypted room: %s", dial, where))
 		_ = b.mx.Leave(ctx, ghost, room)
-		log.Info().Str("phone_room", newRoom).Msg("encrypted room: made an unencrypted phone room")
+		log.Info().Str("phone_room", newRoom).Msg("encrypted room: calls happen in an unencrypted phone room")
 		return
 	}
 	b.saveRoom(room, PhoneRoom{Ghost: ghost, User: inviter})
@@ -244,8 +272,36 @@ func (b *Bridge) mayInvite(user string) bool {
 	return b.hasLogin != nil && b.cfg.credentialsKey != "" && loginAllowed(b.cfg.LoginsAllowed, user)
 }
 
+// lockPair keeps two calls between the same ghost and user from both making a phone room.
+func (b *Bridge) lockPair(ghost, user string) (unlock func()) {
+	key := ghost + " " + user
+	b.mu.Lock()
+	l := b.pairs[key]
+	if l == nil {
+		l = &pairLock{}
+		b.pairs[key] = l
+	}
+	l.users++
+	b.mu.Unlock()
+	l.Lock()
+	return func() {
+		l.Unlock()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if l.users--; l.users == 0 {
+			delete(b.pairs, key)
+		}
+	}
+}
+
+type pairLock struct {
+	sync.Mutex
+	users int // who has it or waits for it (Bridge.mu held)
+}
+
 // phoneRoom finds the phone room between a ghost and a user, or makes one and invites the user.
 func (b *Bridge) phoneRoom(ctx context.Context, ghost, user, name string) (room string, created bool, err error) {
+	defer b.lockPair(ghost, user)()
 	if err := b.mx.EnsureGhost(ctx, ghost, name); err != nil {
 		return "", false, fmt.Errorf("registering the ghost: %w", err)
 	}
@@ -551,8 +607,9 @@ func (b *Bridge) dial(ctx context.Context, c *call, u UserConfig, ring time.Dura
 		b.mu.Unlock()
 		c.cancel()
 		b.log.Info().Err(err).Str("room", c.room).Msg("call not answered")
-		b.metrics.ended(out, resultOf(err))
-		_ = b.mx.Notice(context.Background(), c.ghost, c.room, fmt.Sprintf("Call to %s: %s", c.dial, whyNot(err)))
+		why, result := whyNot(err)
+		b.metrics.ended(out, result)
+		_ = b.mx.Notice(context.Background(), c.ghost, c.room, fmt.Sprintf("Call to %s: %s", c.dial, why))
 		return
 	}
 	c.state, c.started = connected, b.now()
@@ -596,12 +653,28 @@ func (b *Bridge) publish(c *call) (eventID string, ok bool, err error) {
 	if !b.current(c) {
 		return "", false, nil
 	}
-	m.owner = c // also if it fails: it may have arrived all the same
+	m.owner, m.since = c, b.now() // also if it fails: it may have arrived all the same
 	ctx, cancel := context.WithTimeout(context.Background(), membershipTimeout)
 	defer cancel()
 	eventID, err = b.mx.SetMembership(ctx, c.ghost, c.room,
-		MembershipContent(c.room, c.ghost, ghostDevice, b.cfg.LiveKit.ServiceURL, membershipExpiresMS))
+		MembershipContent(c.room, c.ghost, ghostDevice, b.cfg.LiveKit.ServiceURL, membershipLifetime, time.Time{}))
 	return eventID, err == nil, err
+}
+
+// extend publishes the ghost's membership again, to last for another membershipLifetime from now.
+func (b *Bridge) extend(c *call) error {
+	m := b.member(c.room)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.owner != c || !b.current(c) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), membershipTimeout)
+	defer cancel()
+	// Its lifetime counts from when the ghost joined
+	_, err := b.mx.SetMembership(ctx, c.ghost, c.room,
+		MembershipContent(c.room, c.ghost, ghostDevice, b.cfg.LiveKit.ServiceURL, b.now().Sub(m.since)+membershipLifetime, m.since))
+	return err
 }
 
 // unpublish clears the ghost's membership if it is c's.
@@ -622,18 +695,27 @@ func (b *Bridge) unpublish(c *call) {
 
 // watch notices what nobody tells the bridge: the phone hanging up (its participant leaves
 // LiveKit's room), the user's client being gone without having left the call (it crashed or lost
-// its network), and a call that LiveKit should have ended for its length.
+// its network), and a call that LiveKit should have ended for its length. It also keeps the ghost's
+// membership from running out.
 func (b *Bridge) watch(c *call) {
 	b.mu.Lock()
 	started := c.started
 	b.mu.Unlock()
 	length := b.cfg.Limits.callLength()
 	var phoneGone, alone time.Time // since when; zero: not
+	extendAt := b.now().Add(membershipLifetime / 2)
 	t := time.NewTicker(b.pollEvery)
 	defer t.Stop()
 	for range t.C {
 		if !b.current(c) {
 			return
+		}
+		if now := b.now(); !now.Before(extendAt) {
+			extendAt = now.Add(membershipLifetime / 2)
+			if err := b.extend(c); err != nil {
+				b.log.Warn().Err(err).Str("room", c.room).Msg("extending the ghost's membership failed: trying again in a minute")
+				extendAt = now.Add(time.Minute)
+			}
 		}
 		tooLong := length > 0 && b.now().Sub(started) >= length
 		if tooLong && b.now().Sub(started) >= length+time.Minute {
@@ -713,17 +795,59 @@ func (b *Bridge) end(c *call, why string) {
 	b.log.Info().Str("room", c.room).Str("why", why).Msg("call ended")
 }
 
-func whyNot(err error) string {
-	s := err.Error()
-	switch {
-	case errors.Is(err, context.DeadlineExceeded), strings.Contains(s, "timeout"), strings.Contains(s, "408"), strings.Contains(s, "480"):
-		return "no answer."
-	case strings.Contains(s, "486"), strings.Contains(s, "busy"):
-		return "busy."
-	case strings.Contains(s, "404"), strings.Contains(s, "484"):
-		return "number not found."
-	case strings.Contains(s, "403"):
-		return "not allowed by the office phone system."
+// whyNot: why a call out wasn't answered, for the user and for the metrics. What the user can't make
+// anything of is only in the log: it may have addresses and names of servers.
+func whyNot(err error) (text, result string) {
+	code := sipStatus(err)
+	switch code {
+	case 408, 480, 487:
+		return "no answer.", resultNoAnswer
+	case 486, 600:
+		return "busy.", resultBusy
+	case 603, 607, 608:
+		return "they declined the call.", resultDeclined
+	case 404, 410, 484, 604:
+		return "number not found.", resultNotFound
+	case 401, 402, 403, 407:
+		return "not allowed by the office phone system.", resultRefused
+	case 415, 488, 606:
+		return "failed: the phone system and the bridge found no audio format they both know.", resultFailed
+	case 0:
+		if timedOut(err) {
+			return "no answer.", resultNoAnswer
+		}
+		return "failed. Try again, or ask the administrator: the reason is in the bridge's log.", resultFailed
 	}
-	return "failed (" + s + ")."
+	if code >= 500 && code < 600 {
+		return fmt.Sprintf("failed: the phone system can't place it now (SIP status %d).", code), resultFailed
+	}
+	return fmt.Sprintf("failed (SIP status %d).", code), resultFailed
+}
+
+// sipStatus is the SIP status in LiveKit's answer, 0 if it has none.
+func sipStatus(err error) int {
+	if s := livekit.SIPStatusFrom(err); s != nil {
+		return int(s.GetCode())
+	}
+	if m := sipStatusText.FindStringSubmatch(err.Error()); m != nil { // LiveKit before it sent them on their own
+		code, _ := strconv.Atoi(m[1])
+		return code
+	}
+	return 0
+}
+
+var sipStatusText = regexp.MustCompile(`\bsip status:? ([1-6][0-9]{2})\b`)
+
+// timedOut: the phone rang for as long as the bridge lets it. LiveKit gives no SIP status then.
+func timedOut(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	const rang = "sip request timed out"
+	var te twirp.Error // errors without a SIP status come as LiveKit's server sent them
+	if errors.As(err, &te) {
+		return te.Code() == twirp.DeadlineExceeded || te.Code() == twirp.Canceled && te.Msg() == rang
+	}
+	st, ok := grpcstatus.FromError(err)
+	return ok && (st.Code() == codes.DeadlineExceeded || st.Code() == codes.Canceled && st.Message() == rang)
 }

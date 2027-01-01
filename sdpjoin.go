@@ -245,12 +245,83 @@ func joinSDP(pbxOffer, lkOffer []byte, srtp bool) (toPBX, toLK []byte, err error
 	if pcr == nil {
 		toPBX = answerSDP(l.addr, l.port, "RTP/AVP", *pc, pdtmf, ptime, nil)
 		toLK = answerSDP(p.addr, p.port, "RTP/AVP", *lc, ldtmf, ptime, nil)
-		return toPBX, toLK, nil
+		return answerTo(pbxOffer, toPBX), answerTo(lkOffer, toLK), nil
 	}
 	// Each answer carries the other side's key under the tag of the offer it answers
 	toPBX = answerSDP(l.addr, l.port, p.proto, *pc, pdtmf, ptime, &sdpCrypto{tag: pcr.tag, suite: pcr.suite, params: lcr.params})
 	toLK = answerSDP(p.addr, p.port, l.proto, *lc, ldtmf, ptime, &sdpCrypto{tag: lcr.tag, suite: lcr.suite, params: pcr.params})
-	return toPBX, toLK, nil
+	return answerTo(pbxOffer, toPBX), answerTo(lkOffer, toLK), nil
+}
+
+// usableAudio is an offer without the audio the bridge can't take: if it has both RTP/SAVP, which needs
+// SRTP, and RTP/AVP lines, and srtp is false, then the first ones get port 0 (not used). The first
+// audio line with a port is then the one that counts (parseOffer).
+func usableAudio(offer []byte, srtp bool) []byte {
+	audio := func(l string) (f []string, secure bool) {
+		if f = strings.SplitN(l, " ", 4); len(f) < 4 || f[0] != "m=audio" || f[1] == "0" {
+			return nil, false
+		}
+		return f, strings.Contains(f[2], "SAVP")
+	}
+	plain := false
+	for l := range strings.Lines(string(offer)) {
+		if f, secure := audio(strings.TrimRight(l, "\r\n")); f != nil && !secure {
+			plain = true
+		}
+	}
+	if srtp || !plain {
+		return offer
+	}
+	return mapSDPLines(offer, func(l string) (string, bool) {
+		if f, secure := audio(l); secure {
+			f[1] = "0"
+			return strings.Join(f, " "), true
+		}
+		return l, true
+	})
+}
+
+// checkOffer: whether a call with this offer could get audio at all, as far as that can be told before
+// the other side's offer is there.
+func checkOffer(offer []byte, srtp bool) error {
+	m, err := parseOffer(offer)
+	if err != nil {
+		return err
+	}
+	if m.audioCodec() == nil {
+		return errNoCommonCodec
+	}
+	if strings.Contains(m.proto, "SAVP") && !srtp {
+		return errNoCommonCrypto
+	}
+	return nil
+}
+
+// answerTo gives an answer as many m= lines as its offer has, in the offer's order (RFC 3264, 6): the
+// answer's own takes the place of the audio it answers, and the others are refused with port 0.
+func answerTo(offer, answer []byte) []byte {
+	at := strings.Index(string(answer), "m=")
+	if at < 0 {
+		return answer
+	}
+	var b strings.Builder
+	b.Write(answer[:at])
+	placed := false
+	for l := range strings.Lines(string(offer)) {
+		f := strings.SplitN(strings.TrimRight(l, "\r\n"), " ", 4)
+		switch {
+		case !strings.HasPrefix(l, "m=") || len(f) < 4:
+		case f[0] == "m=audio" && f[1] != "0" && !placed:
+			b.Write(answer[at:])
+			placed = true
+		default:
+			b.WriteString(f[0] + " 0 " + f[2] + " " + f[3] + "\r\n")
+		}
+	}
+	if !placed {
+		return answer
+	}
+	return []byte(b.String())
 }
 
 // joinedSRTP: whether an answer joinSDP made carries a key (for the log).

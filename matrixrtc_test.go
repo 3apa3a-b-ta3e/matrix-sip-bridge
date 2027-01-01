@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestLiveKitRoom(t *testing.T) {
 	// printf '["!abc:example.org","m.call#room"]' | openssl dgst -sha256 -binary | base64
@@ -14,9 +17,15 @@ func TestMembership(t *testing.T) {
 	if k := MembershipStateKey("@sip_102:example.com", "SIPBRIDGE"); k != "_@sip_102:example.com_SIPBRIDGE_m.call" {
 		t.Errorf("state key %q", k)
 	}
-	c := MembershipContent("!r:k", "@sip_102:k", "SIPBRIDGE", "https://rtc.example/livekit/jwt", 1000)
+	c := MembershipContent("!r:k", "@sip_102:k", "SIPBRIDGE", "https://rtc.example/livekit/jwt", time.Second, time.Time{})
 	if c["membershipID"] != "@sip_102:k:SIPBRIDGE" || c["call_id"] != "" || !IsActiveMembership(c) {
 		t.Errorf("content %v", c)
+	}
+	if _, ok := c["created_ts"]; ok || c["expires"] != int64(1000) {
+		t.Errorf("the first version: %v", c)
+	}
+	if c = MembershipContent("!r:k", "@sip_102:k", "SIPBRIDGE", "", time.Second, time.UnixMilli(5)); c["created_ts"] != int64(5) {
+		t.Errorf("a later version: %v", c)
 	}
 	if IsActiveMembership(map[string]any{}) {
 		t.Error("{} is active")

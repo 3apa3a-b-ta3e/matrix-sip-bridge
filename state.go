@@ -9,6 +9,8 @@ import (
 type PhoneRoom struct {
 	Ghost string `json:"ghost"`
 	User  string `json:"user"`
+	// Since is when it became their phone room (unix time; 0: before the bridge kept that)
+	Since int64 `json:"since,omitempty"`
 }
 
 // Rooms are the phone rooms, kept in a small JSON file (statefile.go).
@@ -39,16 +41,20 @@ func (r *Rooms) Get(roomID string) (PhoneRoom, bool) {
 	return p, ok
 }
 
-// Find is the phone room between a ghost and a user, if there is one.
+// Find is the phone room between a ghost and a user, if there is one: the newest, if there are several.
 func (r *Rooms) Find(ghost, user string) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	newest, found := "", false
 	for room, p := range r.m {
-		if p.Ghost == ghost && p.User == user {
-			return room, true
+		if p.Ghost != ghost || p.User != user {
+			continue
+		}
+		if best := r.m[newest]; !found || p.Since > best.Since || p.Since == best.Since && room > newest {
+			newest, found = room, true
 		}
 	}
-	return "", false
+	return newest, found
 }
 
 // Count is how many phone rooms a user has.

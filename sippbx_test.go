@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,14 +22,32 @@ import (
 // SIP flows of registration mode over real UDP on loopback: a fake PBX (registrar with digest
 // auth, then the caller), a fake livekit-sip (the pickup leg), and the bridge's sipPBX between them.
 
+var lastPort atomic.Int32
+
+// freePort returns a port that nothing listens on, over UDP and TCP. It's below those that the system
+// gives to outgoing connections (and to port 0): tests that run at the same time have many of these, and
+// one could take the port before its listener is up.
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	const first, count = 20000, 12000
+	lastPort.CompareAndSwap(0, int32(1+rand.IntN(count)))
+	for range count {
+		port := first + int(lastPort.Add(1))%count
+		addr := "127.0.0.1:" + strconv.Itoa(port)
+		udp, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			continue
+		}
+		_ = udp.Close()
+		tcp, err := net.Listen("tcp", addr)
+		if err != nil {
+			continue
+		}
+		_ = tcp.Close()
+		return port
 	}
-	defer l.Close()
-	return l.LocalAddr().(*net.UDPAddr).Port
+	t.Fatal("no free port")
+	return 0
 }
 
 // sipPeer is one fake party: a UA listening on its own port, placing calls with dialogs and

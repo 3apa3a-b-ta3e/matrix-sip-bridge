@@ -66,7 +66,17 @@ LiveKit places goes there, and the bridge decides from the dialled number what i
    goes, the membership is cleared, the room gets the duration.
 
 Codecs: livekit-sip offers G.722, PCMU and PCMA (and telephone-event); most PBXs offer at least
-PCMU or PCMA. If there's no common codec, the bridge answers `488 Not Acceptable Here` to both.
+PCMU or PCMA. If there's no common codec, the bridge answers `488 Not Acceptable Here` to both. A call
+in that has no audio at all, or only audio with SRTP (RTP/SAVP) over a connection without TLS, gets the
+488 before it rings.
+
+An answer has as many `m=` lines as its offer, in the same order (RFC 3264): video and everything else
+that isn't used gets port 0. Of an offer with audio both as RTP/SAVP and RTP/AVP, the bridge takes the
+first line it can use.
+
+**Late offer** (an INVITE without SDP, which some PBXs and providers send): the phone rings as usual.
+When the user joins, the PBX gets livekit-sip's offer in the `200 OK`, and its answer comes in the ACK;
+livekit-sip is then answered with that. If the ACK has no answer, both legs are hung up.
 
 ## Calls out
 
@@ -118,7 +128,8 @@ re-INVITE, BYE or INFO is answered with the account's credentials.
 
 ## Registration
 
-- REGISTER with digest auth (MD5; SHA-256 where the server asks for it), `Expires` 300 s by
+- REGISTER with digest auth (MD5; SHA-256 where the server asks for it; of several challenges, the first
+  one the account's credentials fit, RFC 8760), `Expires` 300 s by
   default; re-register at 80% of what the server granted; on failure, retry with backoff (5 s up to
   5 min) and tell the user if it stays down for more than a minute. Registered again at once: when
   the TCP or TLS connection was closed, and when the server stops or starts answering the keepalive

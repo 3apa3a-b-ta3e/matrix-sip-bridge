@@ -30,21 +30,26 @@ func MembershipStateKey(userID, deviceID string) string {
 	return "_" + userID + "_" + deviceID + "_m.call"
 }
 
-// MembershipContent is a call membership as Element Call publishes it, for a ghost's device.
-func MembershipContent(roomID, userID, deviceID, serviceURL string, expiresMS int64) map[string]any {
-	return map[string]any{
+// MembershipContent is a call membership as Element Call publishes it, for a ghost's device. It expires
+// this long after created, or after the event itself if that's zero (the first version, as in CallMember).
+func MembershipContent(roomID, userID, deviceID, serviceURL string, expires time.Duration, created time.Time) map[string]any {
+	content := map[string]any{
 		"application":   "m.call",
 		"call_id":       "",
 		"scope":         "m.room",
 		"device_id":     deviceID,
 		"membershipID":  Identity(userID, deviceID),
-		"expires":       expiresMS,
+		"expires":       expires.Milliseconds(),
 		"m.call.intent": "audio",
 		"focus_active":  map[string]any{"type": "livekit", "focus_selection": "multi_sfu"},
 		"foci_preferred": []any{map[string]any{
 			"type": "livekit", "livekit_service_url": serviceURL, "livekit_alias": roomID,
 		}},
 	}
+	if !created.IsZero() {
+		content["created_ts"] = created.UnixMilli()
+	}
+	return content
 }
 
 // IsActiveMembership tells a member in the call (device_id and a focus) from one who left ({}).

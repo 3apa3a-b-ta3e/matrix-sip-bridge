@@ -79,7 +79,8 @@ type sipPBX struct {
 type sipLeg struct {
 	id       string
 	d        *sipgo.DialogServerSession
-	offer    []byte
+	offer    []byte        // empty: a late offer, the answer in the ACK has the PBX's audio
+	ackSDP   []byte        // that answer (sipPBX.mu held)
 	secure   bool          // the PBX's call in came over TLS: its SDP (and SRTP keys) was encrypted
 	answered bool          // a 2xx is being or was sent
 	pickup   bool          // livekit-sip's leg, not the PBX's
@@ -103,10 +104,11 @@ type sipAccount struct {
 	// replaced: another account took over its contact, so it doesn't unregister when it stops
 	replaced atomic.Bool
 
-	cancel context.CancelFunc // stops its loops: it unregisters
-	done   chan struct{}      // closed when its registration loop has ended
-	again  chan string        // register now, and why (registerAgain)
-	first  chan error         // its first registration's result (a login waits for it)
+	cancel      context.CancelFunc // stops its loops: it unregisters
+	done        chan struct{}      // closed when its registration loop has ended
+	again       chan string        // register now, and why (registerAgain)
+	registering atomic.Bool        // a REGISTER is under way
+	first       chan error         // its first registration's result (a login waits for it)
 
 	mu       sync.Mutex
 	cred     SIPCred
@@ -286,13 +288,16 @@ func (p *sipPBX) Run(ctx context.Context) {
 	p.wg.Wait() // the accounts have unregistered
 }
 
-// startLocked runs an account's registration and keepalive (p.mu held, Run's context set).
+// startLocked runs an account's registration, keepalive and watch over its connection (p.mu held, Run's context set).
 func (p *sipPBX) startLocked(a *sipAccount) {
 	actx, cancel := context.WithCancel(p.runCtx)
 	a.cancel, a.done, a.again = cancel, make(chan struct{}), make(chan string, 1)
 	p.wg.Add(2)
 	go func() { defer p.wg.Done(); defer close(a.done); p.registerLoop(actx, a) }()
 	go func() { defer p.wg.Done(); p.keepalive(actx, a) }()
+	if a.transport != "udp" {
+		p.wg.Go(func() { p.watchConnection(actx, a) })
+	}
 }
 
 // addAccount adds an account and starts registering it (at once if Run is up, else when it is).
@@ -366,7 +371,9 @@ func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
 	wasOK, told := false, false
 	var failing time.Time // since when; zero: it isn't
 	for {
+		a.registering.Store(true)
 		got, err := p.registerAnywhere(ctx, a, callID, tag, &cseq)
+		a.registering.Store(false)
 		a.mu.Lock()
 		a.ok = err == nil
 		if err != nil {
@@ -447,33 +454,28 @@ var keepaliveEvery = 25 * time.Second
 
 // keepalive sends OPTIONS to the account's server, from the same socket as the REGISTER: the traffic
 // keeps the NAT mapping (and the TCP connection) that calls in come back through, also while the
-// registration is failing. When the way to the server turns out to be gone (the connection was
-// closed, or a server that answered before doesn't any more), or to be there again, the account
-// registers at once: until then, calls in would be lost.
+// registration is failing. When the way to the server turns out to be gone (a server that answered
+// before doesn't any more; for closed connections, see watchConnection), or to be there again, the
+// account registers at once: until then, calls in would be lost.
 func (p *sipPBX) keepalive(ctx context.Context, a *sipAccount) {
-	t, tconn := time.NewTicker(p.every), time.NewTicker(p.every/5)
+	t := time.NewTicker(p.every)
 	defer t.Stop()
-	defer tconn.Stop()
 	answered, lost := false, false // the last OPTIONS; no answer any more
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tconn.C:
-			a.mu.Lock()
-			conn, addr := a.conn, a.connAddr
-			if conn != nil && p.connTo(a.transport, addr) != conn {
-				a.conn = nil
-				a.registerAgain("the connection to the server was closed")
-			}
-			a.mu.Unlock()
-			continue
 		case <-t.C:
 		}
 		a.mu.Lock()
 		resolved := !a.resolved.IsZero() // before that, its server hasn't been checked (serverAllowed)
 		a.mu.Unlock()
 		if !resolved {
+			continue
+		}
+		if a.transport != "udp" && (a.registering.Load() || len(a.again) > 0) && p.connTo(a.transport, a.destination()) == nil {
+			// Both would open a connection of their own: the PBX would send calls in over the
+			// registration's, and the bridge would look after the other one
 			continue
 		}
 		req := sip.NewRequest(sip.OPTIONS, a.uri(""))
@@ -505,6 +507,26 @@ func (p *sipPBX) keepalive(ctx context.Context, a *sipAccount) {
 				a.registerAgain("the server answers again")
 			}
 		}
+	}
+}
+
+// watchConnection has the account register at once when the connection that its REGISTER went over was
+// closed. It doesn't wait for the keepalive, which may be waiting itself for an answer that won't come.
+func (p *sipPBX) watchConnection(ctx context.Context, a *sipAccount) {
+	t := time.NewTicker(p.every / 5)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		a.mu.Lock()
+		if a.conn != nil && p.connTo(a.transport, a.connAddr) != a.conn {
+			a.conn = nil
+			a.registerAgain("the connection to the server was closed")
+		}
+		a.mu.Unlock()
 	}
 }
 
@@ -594,15 +616,10 @@ func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.Cal
 	if err == nil && (res.StatusCode == 401 || res.StatusCode == 407) {
 		// The bridge answers the challenge itself: a login keeps HA1, not the password, and
 		// sipgo's helpers want the password
-		chalName, authName := authHeaders(res.StatusCode)
-		chal := res.GetHeader(chalName)
-		if chal == nil {
-			return 0, fmt.Errorf("%d without %s", res.StatusCode, chalName)
-		}
 		a.mu.Lock()
 		cred := a.cred
 		a.mu.Unlock()
-		value, realm, algo, aerr := cred.authorize(chal.Value(), "REGISTER", req.Recipient.Addr())
+		answer, realm, algo, aerr := cred.answerChallenge(res, "REGISTER", req.Recipient.Addr())
 		a.mu.Lock()
 		a.realm, a.algo = realm, algo
 		a.mu.Unlock()
@@ -613,7 +630,7 @@ func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.Cal
 		req = req.Clone()
 		req.RemoveHeader("Via")
 		req.CSeq().SeqNo++
-		req.AppendHeader(sip.NewHeader(authName, value))
+		req.AppendHeader(answer)
 		res, err = cli.Do(rctx, req, sipgo.ClientRequestAddVia)
 		if err == nil && res == nil {
 			err = errNoResponse
@@ -740,12 +757,23 @@ func (p *sipPBX) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		args = []string{"in", a.user}
 		secure = a.transport == "tls" && strings.EqualFold(req.Transport(), "TLS")
 	}
+	// A call that can't get any audio is refused before it rings. Without an offer, the PBX wants one
+	// from the bridge (late offer: lateOffer)
+	offer := req.Body()
+	if len(offer) > 0 || pickup {
+		offer = usableAudio(offer, secure || pickup)
+		if err := checkOffer(offer, secure || pickup); err != nil {
+			p.log.Warn().Err(err).Str("from", src).Strs("args", args).Msg("INVITE without audio the bridge could pass on: refused")
+			_ = tx.Respond(sip.NewResponseFromRequest(req, 488, "Not Acceptable Here", nil))
+			return
+		}
+	}
 	d, err := p.dua.ReadInvite(req, tx)
 	if err != nil {
 		_ = tx.Respond(sip.NewResponseFromRequest(req, 400, err.Error(), nil))
 		return
 	}
-	leg := &sipLeg{id: d.ID, d: d, offer: req.Body(), secure: secure, pickup: pickup, account: account, final: make(chan struct{})}
+	leg := &sipLeg{id: d.ID, d: d, offer: offer, secure: secure, pickup: pickup, account: account, final: make(chan struct{})}
 	p.mu.Lock()
 	p.legs[leg.id] = leg
 	p.mu.Unlock()
@@ -789,6 +817,11 @@ func (p *sipPBX) onAck(req *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	if leg := p.legOf(req); leg != nil {
+		p.mu.Lock()
+		if len(leg.offer) == 0 && leg.ackSDP == nil {
+			leg.ackSDP = req.Body()
+		}
+		p.mu.Unlock()
 		_ = leg.d.ReadAck(req, tx)
 	}
 }
@@ -900,6 +933,9 @@ func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(a.offer) == 0 {
+		return p.lateOffer(a, b)
+	}
 	toA, toB, err := joinSDP(a.offer, b.offer, a.secure)
 	if err != nil {
 		_ = p.reject(a.id, 488, "Not Acceptable Here")
@@ -907,13 +943,7 @@ func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
 		return "", err
 	}
 	p.log.Info().Bool("srtp", joinedSRTP(toA)).Msg("call in joined")
-	m := newMedia(p.serverSide("PBX", a.d, a.account, toA, a.offer), p.serverSide("livekit-sip", b.d, nil, toB, b.offer), toA, p.log,
-		func() { // both legs, and the call logic hears of it
-			for _, leg := range []*sipLeg{a, b} {
-				_ = p.Hangup(context.Background(), leg.id)
-				p.ended(leg)
-			}
-		})
+	m := p.mediaIn(a, b, toA, a.offer, toB, toA)
 	p.mu.Lock()
 	a.answered, b.answered = true, true
 	a.media, b.media = m, m
@@ -936,6 +966,49 @@ func (p *sipPBX) Bridge(_ context.Context, channels ...string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+	}
+	return "sip:" + a.id, nil
+}
+
+// mediaIn is the media of a call in: what each leg was sent and sent itself, and the answer that settled
+// the codec and key.
+func (p *sipPBX) mediaIn(a, b *sipLeg, toA, fromA, toB, answer []byte) *media {
+	return newMedia(p.serverSide("PBX", a.d, a.account, toA, fromA), p.serverSide("livekit-sip", b.d, nil, toB, b.offer), answer, p.log,
+		func() { // both legs, and the call logic hears of it
+			for _, leg := range []*sipLeg{a, b} {
+				_ = p.Hangup(context.Background(), leg.id)
+				p.ended(leg)
+			}
+		})
+}
+
+// lateOffer answers a call in that came without an offer: the PBX gets livekit-sip's, as for a call out,
+// and livekit-sip then gets the answer that comes in the PBX's ACK. An error leaves hanging up to the
+// caller.
+func (p *sipPBX) lateOffer(a, b *sipLeg) (string, error) {
+	offer := offerToPBX(b.offer, a.secure)
+	p.mu.Lock()
+	a.answered = true
+	p.mu.Unlock()
+	defer a.finish()
+	if err := a.d.RespondSDP(offer); err != nil { // returns once ACKed
+		return "", err
+	}
+	p.mu.Lock()
+	answer := a.ackSDP
+	p.mu.Unlock()
+	if _, err := parseOffer(answer); err != nil {
+		return "", fmt.Errorf("the PBX's ACK to the bridge's offer: %w", err)
+	}
+	p.log.Info().Bool("srtp", joinedSRTP(answer)).Msg("call in without an offer joined")
+	m := p.mediaIn(a, b, offer, answer, answer, answer)
+	p.mu.Lock()
+	b.answered = true
+	a.media, b.media = m, m
+	p.mu.Unlock()
+	defer b.finish()
+	if err := b.d.RespondSDP(answer); err != nil {
+		return "", err
 	}
 	return "sip:" + a.id, nil
 }

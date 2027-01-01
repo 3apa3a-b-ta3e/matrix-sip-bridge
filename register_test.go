@@ -83,7 +83,24 @@ func TestRegistersAgainAfterLostConnection(t *testing.T) {
 	if n := reg.registrations(); n != 1 {
 		t.Fatalf("%d registrations while all is well", n)
 	}
-	_ = pbx.ua.TransportLayer().Pool("tcp").Clear() // the PBX closes its connections
+	// The PBX closes the connection (its pool's Clear leaves those open that nothing uses at the moment)
+	reg.mu.Lock()
+	source := reg.sources[0]
+	if slices.ContainsFunc(reg.keepalives, func(from string) bool { return from != source }) {
+		t.Errorf("registered from %s, keepalives from %v", source, reg.keepalives)
+	}
+	kept := len(reg.keepalives)
+	reg.silent = true // and a keepalive is waiting for its answer
+	reg.mu.Unlock()
+	eventually(t, "another keepalive", func() bool { reg.mu.Lock(); defer reg.mu.Unlock(); return len(reg.keepalives) > kept })
+	reg.set(func() { reg.silent = false })
+	conn, err := pbx.ua.TransportLayer().GetConnection("tcp", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
 	eventually(t, "registered over a new connection", func() bool { return reg.registrations() == 2 })
 	time.Sleep(300 * time.Millisecond)
 	reg.mu.Lock()
