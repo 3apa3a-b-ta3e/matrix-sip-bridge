@@ -107,6 +107,8 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
     first call"). Without it, nothing changes.
 - **0.15.1** (tried on the same bench): Go 1.27, Alpine 3.25 and newer libraries; Go 1.27 is needed to
   build it. Nothing to change when upgrading.
+- **0.15.2:** the log says what each TLS server agrees on, to find those that still need P-256 or have no
+  post-quantum key exchange (REGISTRATION.md, "TLS"). Nothing to change when upgrading.
 
 ## Code map
 

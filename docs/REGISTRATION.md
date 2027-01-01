@@ -285,6 +285,19 @@ anyway (with `tls_insecure`, they go to the checked address). Calls in come back
 connection, so nothing needs to reach the bridge. TLS protects the signalling, including the SDP;
 the audio is protected by SRTP (below).
 
+**Post-quantum and P-256:** the bridge offers post-quantum key exchange (ML-KEM together with an
+elliptic curve) first. P-384, P-521, X25519 and, last, P-256 alone are only for servers without it.
+SRTP's keys are in the SDP, so whoever records a call and later breaks the TLS key exchange can listen
+to it. The log says once for each server what was agreed on (`"message":"TLS connection"`):
+
+- `key_exchange` and `post_quantum`: `X25519MLKEM768` and `true` is what you want. Asterisk needs
+  OpenSSL 3.5 or newer for it. With TLS 1.2 it's `unknown`, and never post-quantum.
+- `certificate_keys`: the server's key, then those of its CAs. For one without `P-256`, give the PBX a
+  P-384 or RSA key.
+
+The bridge refuses none of them. It has no elliptic-curve keys of its own for SIP; those of its Matrix
+encryption (Curve25519, Ed25519) are laid down by Matrix.
+
 ## DTMF
 
 Element has no keypad in calls. During a call, a message in the phone room from its user that is

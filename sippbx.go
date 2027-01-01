@@ -168,6 +168,7 @@ func newSIPPBX(cfg *Config, log zerolog.Logger) (*sipPBX, error) {
 	if err != nil {
 		return nil, err
 	}
+	tlsConf.VerifyConnection = tlsReport(log)
 	ua, err := sipgo.NewUA(sipgo.WithUserAgent("matrix-sip-bridge"), sipgo.WithUserAgentHostname(advHost),
 		sipgo.WithUserAgenTLSConfig(tlsConf),
 		sipgo.WithUserAgentTransportLayerOptions(sip.WithTransportLayerConnectionReuse(true)))
