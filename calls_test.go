@@ -174,11 +174,11 @@ func newTestBridge(t *testing.T) (*Bridge, *fakeMatrix, *fakeLiveKit) {
 
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	for i := 0; i < 200; i++ {
+	// Much longer than it takes, as CI machines can be slow
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		if cond() {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for: %s", what)
 }
