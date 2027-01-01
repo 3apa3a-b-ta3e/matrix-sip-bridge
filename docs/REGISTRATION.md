@@ -291,7 +291,11 @@ SRTP's keys are in the SDP, so whoever records a call and later breaks the TLS k
 to it. The log says once for each server what was agreed on (`"message":"TLS connection"`):
 
 - `key_exchange` and `post_quantum`: `X25519MLKEM768` and `true` is what you want. Asterisk needs
-  OpenSSL 3.5 or newer for it. With TLS 1.2 it's `unknown`, and never post-quantum.
+  `method=tlsv1_3` in its TLS transport and OpenSSL 3.5 or newer for it; with an older OpenSSL,
+  `tlsv1_3` gives `CurveP384`.
+- With TLS 1.2 (`method=tlsv1_2`), `key_exchange` is `unknown`, and never post-quantum. The PBX doesn't
+  need P-256 if `openssl s_client -connect pbx.example.com:5061 -groups P-384:X25519` gets a connection
+  (`New, TLSv1.2, Cipher is …`, not `(NONE)`).
 - `certificate_keys`: the server's key, then those of its CAs. For one without `P-256`, give the PBX a
   P-384 or RSA key.
 
