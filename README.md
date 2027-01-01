@@ -84,7 +84,8 @@ state_path: /data/rooms.json        # the phone rooms (keep /data on a volume)
 ```
 
 Environment: `SIPBRIDGE_LIVEKIT_SECRET` (required), `SIPBRIDGE_ARI_PASSWORD` (for calls in; if
-it's empty, the bridge still runs and logs that calls in are off).
+it's empty, the bridge still runs and logs that calls in are off), `SIPBRIDGE_DOUBLE_PUPPET_TOKEN` (optional,
+see "Ringing for the first call").
 
 Registration mode (`pbx.mode: register`) replaces `ari` with a `sip` section and, for logins
 through the bot, `logins_allowed`, `servers_allowed` and `SIPBRIDGE_CREDENTIALS_KEY`:
@@ -145,6 +146,37 @@ number_rules:
 ```
 
 Rooms made before a rule was added stay as they are.
+
+### Ringing for the first call
+
+Element only rings in rooms that the user has joined. A call from a new number needs a new room, so by
+default the user gets an invitation, and only the next call from that number rings.
+
+With **double puppeting**, the bridge accepts its own invitation for the user and marks the room as their
+direct chat, and the first call rings like any other. It needs the token of a second appservice, which may
+act as the users of the homeserver. If you have one for the mautrix bridges
+([their guide](https://docs.mau.fi/bridges/general/double-puppeting.html)), use its `as_token`. Otherwise,
+register one:
+
+```yaml
+id: doublepuppet
+url: null                           # the homeserver sends it nothing
+as_token: <random>                  # SIPBRIDGE_DOUBLE_PUPPET_TOKEN
+hs_token: <random>
+sender_localpart: <random>
+rate_limited: false
+namespaces:
+  users:
+  - exclusive: false
+    regex: '@.*:example\.com'
+```
+
+**Whoever has this token can act as any user of the homeserver,** so keep it as safe as an
+administrator's password. The bridge uses it to join phone rooms and to change `m.direct`, and for nothing
+else. To allow less, name only the users with phone calls in the `regex`. Don't add the users to the
+bridge's own registration: the homeserver would then send it the events of all their rooms.
+
+If accepting fails, the user gets the invitation as before, and the log says why.
 
 ### Who can reach the phone numbers
 

@@ -28,6 +28,8 @@ type fakeMatrix struct {
 	redactErr error
 	published []map[string]any // the memberships
 	creating  chan struct{}    // CreatePhoneRoom answers when it is closed
+	puppet    bool             // the bridge may act as the users
+	acceptErr error
 }
 
 func (f *fakeMatrix) add(s string) { f.mu.Lock(); f.log = append(f.log, s); f.mu.Unlock() }
@@ -70,6 +72,13 @@ func (f *fakeMatrix) CreatePhoneRoom(_ context.Context, g, u string) (string, er
 		<-f.creating
 	}
 	return "!new:k", nil
+}
+func (f *fakeMatrix) Accept(_ context.Context, g, r, u string) (bool, error) {
+	if !f.puppet || f.acceptErr != nil {
+		return false, f.acceptErr
+	}
+	f.add("accept " + r + " " + u)
+	return true, nil
 }
 func (f *fakeMatrix) SetMembership(_ context.Context, g, r string, c map[string]any) (string, error) {
 	if len(c) == 0 {

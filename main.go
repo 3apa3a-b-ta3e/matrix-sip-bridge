@@ -110,7 +110,12 @@ func run(ctx context.Context, cfg *Config, log zerolog.Logger) error {
 	if rooms.Damaged != nil {
 		log.Error().Err(rooms.Damaged).Msg("the phone rooms' file is damaged: using its backup, which may lack the last change")
 	}
-	b := NewBridge(cfg, asMatrix{as: as}, lk, rooms, log)
+	mx := asMatrix{as: as}
+	if cfg.puppetToken != "" {
+		mx.puppet = &puppet{as: as, token: cfg.puppetToken, domain: cfg.Homeserver.Domain}
+		log.Info().Msg("double puppeting is on: first calls from new numbers ring")
+	}
+	b := NewBridge(cfg, mx, lk, rooms, log)
 	blog := log.With().Str("component", "bot").Logger()
 	var logins *Logins
 	switch {

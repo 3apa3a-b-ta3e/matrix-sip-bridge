@@ -20,7 +20,10 @@ var (
 )
 
 // asMatrix does the Matrix side as the ghosts, through the appservice API.
-type asMatrix struct{ as *appservice.AppService }
+type asMatrix struct {
+	as     *appservice.AppService
+	puppet *puppet // nil: the bridge can't act as the users
+}
 
 func (m asMatrix) intent(ghost string) *appservice.IntentAPI { return m.as.Intent(id.UserID(ghost)) }
 
@@ -64,6 +67,10 @@ func (m asMatrix) Membership(ctx context.Context, ghost, room, user string) (str
 		return "", err
 	}
 	return string(c.Membership), nil
+}
+
+func (m asMatrix) Accept(ctx context.Context, ghost, room, user string) (bool, error) {
+	return m.puppet.accept(ctx, ghost, room, user)
 }
 
 // CreatePhoneRoom makes an unencrypted DM-style room for one user and one number.
