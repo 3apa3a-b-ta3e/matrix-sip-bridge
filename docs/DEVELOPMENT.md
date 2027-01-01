@@ -101,6 +101,10 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
   - why a call out failed is taken from the SIP status that LiveKit gives, and the phone room no longer
     gets internal error texts;
   - missed calls notify the user.
+- **0.15.0** (not field-tested yet; tried on the same bench):
+  - with the token of a double puppeting appservice (`SIPBRIDGE_DOUBLE_PUPPET_TOKEN`), the bridge accepts
+    its invitations for the users, so the first call from a new number rings (README, "Ringing for the
+    first call"). Without it, nothing changes.
 
 ## Code map
 
@@ -110,6 +114,7 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
 | `config.go` | the YAML config and its checks; env secrets |
 | `calls.go`, `inbound.go` | the call logic (Bridge): calls out, calls in, ringing, decline, hang-ups |
 | `matrix.go`, `matrixrtc.go` | Matrix side (asMatrix, botMX with encryption), MatrixRTC membership |
+| `puppet.go` | double puppeting: accepting the ghosts' invitations for the users |
 | `livekit.go` | LiveKit: dial (with the X-Matrix-* headers), presence, removal |
 | `ari.go` | ARI mode: Asterisk's REST + websocket |
 | `sippbx.go` | registration mode: listener, accounts, REGISTER/keepalive, calls in, the pickup leg |

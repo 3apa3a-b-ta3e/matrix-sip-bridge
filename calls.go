@@ -39,6 +39,9 @@ type Matrix interface {
 	// "" (never a member)
 	Membership(ctx context.Context, ghost, room, user string) (string, error)
 	CreatePhoneRoom(ctx context.Context, ghost, user string) (string, error)
+	// Accept accepts the ghost's invitation for the user, if the bridge may act as them (false: it may
+	// not, so the user has to)
+	Accept(ctx context.Context, ghost, room, user string) (bool, error)
 	SetMembership(ctx context.Context, ghost, room string, content map[string]any) (string, error)
 	// InCall: the ghost's call membership in the room is an active one
 	InCall(ctx context.Context, ghost, room string) (bool, error)
@@ -240,14 +243,17 @@ func (b *Bridge) OnInvite(ctx context.Context, room, ghost, inviter string) {
 		return
 	}
 	if enc {
-		newRoom, created, err := b.phoneRoom(ctx, ghost, inviter, displayName(localpart(ghost), dial))
+		newRoom, is, err := b.phoneRoom(ctx, ghost, inviter, displayName(localpart(ghost), dial))
 		if err != nil {
 			log.Err(err).Msg("creating an unencrypted phone room failed")
 			_ = b.mx.Notice(ctx, ghost, room, "Phone calls can't be end-to-end encrypted, and making an unencrypted room for them failed. Ask the administrator.")
 			return
 		}
 		where := "I've invited you to it."
-		if !created {
+		switch is {
+		case joinedTo:
+			where = "it's among your chats now.\n" + b.link(newRoom)
+		case thereAlready:
 			where = "you have one already.\n" + b.link(newRoom)
 		}
 		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Phone calls can't be end-to-end encrypted, so calls to %s happen in a separate, unencrypted room: %s", dial, where))
@@ -299,11 +305,20 @@ type pairLock struct {
 	users int // who has it or waits for it (Bridge.mu held)
 }
 
+// roomIs is how phoneRoom came by a room.
+type roomIs int
+
+const (
+	thereAlready roomIs = iota
+	invitedTo           // new: the user has an invitation
+	joinedTo            // new: the user is in it
+)
+
 // phoneRoom finds the phone room between a ghost and a user, or makes one and invites the user.
-func (b *Bridge) phoneRoom(ctx context.Context, ghost, user, name string) (room string, created bool, err error) {
+func (b *Bridge) phoneRoom(ctx context.Context, ghost, user, name string) (room string, is roomIs, err error) {
 	defer b.lockPair(ghost, user)()
 	if err := b.mx.EnsureGhost(ctx, ghost, name); err != nil {
-		return "", false, fmt.Errorf("registering the ghost: %w", err)
+		return "", 0, fmt.Errorf("registering the ghost: %w", err)
 	}
 	for {
 		room, ok := b.rooms.Find(ghost, user)
@@ -318,18 +333,34 @@ func (b *Bridge) phoneRoom(ctx context.Context, ghost, user, name string) (room 
 			b.log.Info().Str("room", room).Str("membership", m).Msg("the user isn't in the phone room any more: a new one")
 		} else if enc, err := b.mx.Encrypted(ctx, ghost, room); err == nil && enc {
 			b.log.Info().Str("room", room).Msg("the phone room is encrypted now: a new one")
-			_ = b.mx.Notice(ctx, ghost, room, "This room is end-to-end encrypted now, and phone calls can't be. They go on in a separate, unencrypted room: I've invited you to it.")
+			_ = b.mx.Notice(ctx, ghost, room, "This room is end-to-end encrypted now, and phone calls can't be. They go on in a separate, unencrypted room, which I'm making now.")
 		} else {
-			return room, false, nil
+			if m == "invite" { // ringing there reaches nobody either
+				b.accept(ctx, ghost, room, user)
+			}
+			return room, thereAlready, nil
 		}
 		b.forgetRoom(room)
 		_ = b.mx.Leave(ctx, ghost, room)
 	}
 	if room, err = b.mx.CreatePhoneRoom(ctx, ghost, user); err != nil {
-		return "", false, fmt.Errorf("creating a phone room: %w", err)
+		return "", 0, fmt.Errorf("creating a phone room: %w", err)
 	}
 	b.saveRoom(room, PhoneRoom{Ghost: ghost, User: user})
-	return room, true, nil
+	if b.accept(ctx, ghost, room, user) {
+		return room, joinedTo, nil
+	}
+	return room, invitedTo, nil
+}
+
+// accept accepts the ghost's invitation for the user, if the bridge may: Element only rings in rooms the
+// user has joined.
+func (b *Bridge) accept(ctx context.Context, ghost, room, user string) bool {
+	ok, err := b.mx.Accept(ctx, ghost, room, user)
+	if err != nil { // it can be half done
+		b.log.Warn().Err(err).Str("room", room).Str("user", user).Bool("joined", ok).Msg("accepting the invitation for the user failed")
+	}
+	return ok
 }
 
 // CallTo is the bot's call-to: it finds or makes the user's phone room for a number and returns
@@ -348,15 +379,18 @@ func (b *Bridge) CallTo(ctx context.Context, user, number string) string {
 		return why
 	}
 	ghost := "@" + lp + ":" + b.cfg.Homeserver.Domain
-	room, created, err := b.phoneRoom(ctx, ghost, user, displayName(lp, dial))
+	room, is, err := b.phoneRoom(ctx, ghost, user, displayName(lp, dial))
 	if err != nil {
 		b.log.Err(err).Str("ghost", ghost).Str("user", user).Msg("call-to: no phone room")
 		return "❌ Making a room for " + dial + " failed. Try again, or ask the administrator."
 	}
 	link := b.link(room)
-	if created {
+	if is != thereAlready {
 		_ = b.mx.Notice(ctx, ghost, room, phoneRoomHelp(dial))
 		b.log.Info().Str("room", room).Str("ghost", ghost).Str("user", user).Msg("call-to: phone room made")
+		if is == joinedTo {
+			return fmt.Sprintf("📞 Here is your room for %s: start a voice call there.\n%s", dial, link)
+		}
 		return fmt.Sprintf("📞 I've invited you to a room for %s: accept, and start a voice call there.\n%s", dial, link)
 	}
 	return fmt.Sprintf("📞 You have a room for %s already: start a voice call there.\n%s", dial, link)
@@ -424,14 +458,14 @@ func (b *Bridge) moveRoom(ctx context.Context, room string, pr PhoneRoom) {
 	b.closeRoom(room, "end-to-end encryption was turned on in this room")
 	lp := localpart(pr.Ghost)
 	dial, _ := DialString(lp)
-	newRoom, created, err := b.phoneRoom(ctx, pr.Ghost, pr.User, displayName(lp, dial))
+	newRoom, is, err := b.phoneRoom(ctx, pr.Ghost, pr.User, displayName(lp, dial))
 	if err != nil {
 		log.Err(err).Msg("the phone room is encrypted now, and making a new one failed")
 		b.saveRoom(room, pr) // tried again when there is a call
 		_ = b.mx.Notice(ctx, pr.Ghost, room, "This room is end-to-end encrypted now, and phone calls can't be. Making a separate room for them failed: try again later, or ask the administrator.")
 		return
 	}
-	if created && dial != "" {
+	if is != thereAlready && dial != "" {
 		_ = b.mx.Notice(ctx, pr.Ghost, newRoom, phoneRoomHelp(dial))
 	}
 	_ = b.mx.Notice(ctx, pr.Ghost, room, "This room is end-to-end encrypted now, and phone calls can't be. They go on in a separate, unencrypted room:\n"+b.link(newRoom))

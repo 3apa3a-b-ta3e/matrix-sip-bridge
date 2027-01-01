@@ -301,8 +301,8 @@ func TestOnePhoneRoom(t *testing.T) {
 	eventually(t, "one is being made", func() bool { return mx.has("create @u:k") })
 	// A call from another number doesn't wait for that one
 	_ = b.rooms.Set("!other:k", PhoneRoom{Ghost: "@sip_202:k", User: "@u:k"})
-	if room, created, err := b.phoneRoom(context.Background(), "@sip_202:k", "@u:k", "202 (phone)"); room != "!other:k" || created || err != nil {
-		t.Errorf("%s %v %v", room, created, err)
+	if room, is, err := b.phoneRoom(context.Background(), "@sip_202:k", "@u:k", "202 (phone)"); room != "!other:k" || is != thereAlready || err != nil {
+		t.Errorf("%s %v %v", room, is, err)
 	}
 	close(mx.creating)
 	for range 4 {

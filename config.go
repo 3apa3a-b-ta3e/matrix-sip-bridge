@@ -116,6 +116,7 @@ type Config struct {
 
 	livekitSecret string
 	ariPassword   string
+	puppetToken   string // empty: the bridge can't accept its invitations for the users (puppet.go)
 }
 
 // PickupPrefix is what LiveKit dials (before the call number) for the pickup leg of a call in.
@@ -250,6 +251,7 @@ func (c *Config) environment(bad *ConfigError) {
 		}
 	}
 	c.credentialsKey = os.Getenv("SIPBRIDGE_CREDENTIALS_KEY")
+	c.puppetToken = os.Getenv("SIPBRIDGE_DOUBLE_PUPPET_TOKEN")
 	if c.PBX.Mode != "register" {
 		return
 	}

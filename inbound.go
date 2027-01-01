@@ -96,14 +96,18 @@ func (b *Bridge) incoming(c *call, ext, number, name string) {
 	if name != "" && name != number && lp != anonymousGhost {
 		who = name + " (" + dial + ")"
 	}
-	room, created, err := b.phoneRoom(ctx, ghost, user, displayName(lp, dial))
+	room, is, err := b.phoneRoom(ctx, ghost, user, displayName(lp, dial))
 	if err != nil {
 		log.Err(err).Msg("no phone room for the call: back to the dialplan")
 		back()
 		return
 	}
-	if created {
-		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Calls with %s happen here (not end-to-end encrypted). Accept this invitation to answer calls from this number in Element. During a call, type digits here (e.g. 1234#) to send them as tones.", dial))
+	if is != thereAlready {
+		accept := "Accept this invitation to answer calls from this number in Element. "
+		if is == joinedTo {
+			accept = ""
+		}
+		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Calls with %s happen here (not end-to-end encrypted). %sDuring a call, type digits here (e.g. 1234#) to send them as tones.", dial, accept))
 	}
 	log = log.With().Str("room", room).Str("user", user).Logger()
 

@@ -101,9 +101,8 @@ The ghost's membership is the legacy state event Element Call uses (state key
 advertises it), published while its phone leg is up or ringing and cleared (`{}`) on hang-up. A
 membership left behind by a crash is cleared at the next start, or expires within an hour: it lasts an
 hour and is published again every 30 minutes, with `created_ts` and a longer `expires`, like
-matrix-js-sdk does. **Later:** a Synapse delayed leave event
-(MSC4140), kept fresh while the call is up, so a crash clears it within a minute; **(to verify)**
-delayed events for appservice-masqueraded users.
+matrix-js-sdk does. Delayed leave events (MSC4140) aren't used: they would only help if the bridge
+crashed and didn't come back, for a request every few seconds in each call.
 
 ## Users and extensions
 
@@ -188,7 +187,7 @@ Element X (iOS):
   close button only, which sends nothing. A ring nobody answers ends after its lifetime.
 - **Calls in through the bridge:** an internal call to the user's extension rang Element "like a
   regular phone call"; Accept, Join, the echo test heard; the user hung up and the room got "Call
-  with … ended after 0:30". The first call from a new number can't ring (see "Limits").
+  with … ended after 0:30". The first call from a new number rings only with double puppeting (see "Limits").
 - Once, LiveKit answered the pickup dial with "twirp error unavailable: no response from servers"
   (livekit-sip subscribed but didn't claim the request) a few minutes after the whole stack had
   restarted; minutes later the same call worked. Probably livekit-sip declining while the host was
@@ -196,8 +195,10 @@ Element X (iOS):
 
 ## Limits (now)
 
-- **The first call from a new number can't ring:** the bridge creates the DM and invites the user,
-  but Element rings only in rooms the user has joined. From the second call on, it rings.
+- **The first call from a new number rings only with double puppeting** (`puppet.go`; README, "Ringing
+  for the first call"): the bridge creates the DM and invites the user, but Element rings only in rooms
+  the user has joined. With the token, the bridge joins for them and adds the room to their `m.direct`
+  before it rings. Without it, calls from that number ring once the user has accepted.
 - **Busy:** a call in while the user's room with that number already has a call goes straight back
   to the dialplan.
 - **Restarts:** calls in progress are ended, not resumed (README, "Restarts"). A lost ARI websocket
@@ -234,16 +235,15 @@ Element X (iOS):
 | M0 ✅ | the inbound mechanism with ARI, without the bridge |
 | M1 ✅ | calls out: ghosts, DM a number, call it; caller ID |
 | M2 ✅ | calls in: extension → Stasis → Element rings → answer / decline / miss |
-| M3 | daily use: busy handling, keeping calls across restarts, delayed-event cleanup, a database, ringing for the first call from a new number |
+| M3 | daily use: busy handling ✅, ringing for the first call from a new number ✅ (double puppeting), keeping calls across restarts, a database |
 | M4 | clients and docs: Element Desktop config, user guide |
 
 ## Open questions
 
-1. Synapse delayed events for appservice-masqueraded users: supported?
-2. Calls from outside (DIDs): route them to the user's extension, or a `Stasis(sip-bridge, in, …)`
+1. Calls from outside (DIDs): route them to the user's extension, or a `Stasis(sip-bridge, in, …)`
    per DID?
-3. Desk phone and Element ringing together (the PBX rings both, the bridge's leg is one of them),
+2. Desk phone and Element ringing together (the PBX rings both, the bridge's leg is one of them),
    or Element instead of the desk phone?
-4. Encrypted rooms would need the bridge to receive each call's media keys (to-device
+3. Encrypted rooms would need the bridge to receive each call's media keys (to-device
    `io.element.call.encryption_keys`) and process the audio itself, instead of livekit-sip passing
    it through. Out of scope until the unencrypted version is in daily use.
