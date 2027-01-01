@@ -104,10 +104,11 @@ type sipAccount struct {
 	// replaced: another account took over its contact, so it doesn't unregister when it stops
 	replaced atomic.Bool
 
-	cancel context.CancelFunc // stops its loops: it unregisters
-	done   chan struct{}      // closed when its registration loop has ended
-	again  chan string        // register now, and why (registerAgain)
-	first  chan error         // its first registration's result (a login waits for it)
+	cancel      context.CancelFunc // stops its loops: it unregisters
+	done        chan struct{}      // closed when its registration loop has ended
+	again       chan string        // register now, and why (registerAgain)
+	registering atomic.Bool        // a REGISTER is under way
+	first       chan error         // its first registration's result (a login waits for it)
 
 	mu       sync.Mutex
 	cred     SIPCred
@@ -287,13 +288,16 @@ func (p *sipPBX) Run(ctx context.Context) {
 	p.wg.Wait() // the accounts have unregistered
 }
 
-// startLocked runs an account's registration and keepalive (p.mu held, Run's context set).
+// startLocked runs an account's registration, keepalive and watch over its connection (p.mu held, Run's context set).
 func (p *sipPBX) startLocked(a *sipAccount) {
 	actx, cancel := context.WithCancel(p.runCtx)
 	a.cancel, a.done, a.again = cancel, make(chan struct{}), make(chan string, 1)
 	p.wg.Add(2)
 	go func() { defer p.wg.Done(); defer close(a.done); p.registerLoop(actx, a) }()
 	go func() { defer p.wg.Done(); p.keepalive(actx, a) }()
+	if a.transport != "udp" {
+		p.wg.Go(func() { p.watchConnection(actx, a) })
+	}
 }
 
 // addAccount adds an account and starts registering it (at once if Run is up, else when it is).
@@ -367,7 +371,9 @@ func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
 	wasOK, told := false, false
 	var failing time.Time // since when; zero: it isn't
 	for {
+		a.registering.Store(true)
 		got, err := p.registerAnywhere(ctx, a, callID, tag, &cseq)
+		a.registering.Store(false)
 		a.mu.Lock()
 		a.ok = err == nil
 		if err != nil {
@@ -448,33 +454,28 @@ var keepaliveEvery = 25 * time.Second
 
 // keepalive sends OPTIONS to the account's server, from the same socket as the REGISTER: the traffic
 // keeps the NAT mapping (and the TCP connection) that calls in come back through, also while the
-// registration is failing. When the way to the server turns out to be gone (the connection was
-// closed, or a server that answered before doesn't any more), or to be there again, the account
-// registers at once: until then, calls in would be lost.
+// registration is failing. When the way to the server turns out to be gone (a server that answered
+// before doesn't any more; for closed connections, see watchConnection), or to be there again, the
+// account registers at once: until then, calls in would be lost.
 func (p *sipPBX) keepalive(ctx context.Context, a *sipAccount) {
-	t, tconn := time.NewTicker(p.every), time.NewTicker(p.every/5)
+	t := time.NewTicker(p.every)
 	defer t.Stop()
-	defer tconn.Stop()
 	answered, lost := false, false // the last OPTIONS; no answer any more
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tconn.C:
-			a.mu.Lock()
-			conn, addr := a.conn, a.connAddr
-			if conn != nil && p.connTo(a.transport, addr) != conn {
-				a.conn = nil
-				a.registerAgain("the connection to the server was closed")
-			}
-			a.mu.Unlock()
-			continue
 		case <-t.C:
 		}
 		a.mu.Lock()
 		resolved := !a.resolved.IsZero() // before that, its server hasn't been checked (serverAllowed)
 		a.mu.Unlock()
 		if !resolved {
+			continue
+		}
+		if a.transport != "udp" && (a.registering.Load() || len(a.again) > 0) && p.connTo(a.transport, a.destination()) == nil {
+			// Both would open a connection of their own: the PBX would send calls in over the
+			// registration's, and the bridge would look after the other one
 			continue
 		}
 		req := sip.NewRequest(sip.OPTIONS, a.uri(""))
@@ -506,6 +507,26 @@ func (p *sipPBX) keepalive(ctx context.Context, a *sipAccount) {
 				a.registerAgain("the server answers again")
 			}
 		}
+	}
+}
+
+// watchConnection has the account register at once when the connection that its REGISTER went over was
+// closed. It doesn't wait for the keepalive, which may be waiting itself for an answer that won't come.
+func (p *sipPBX) watchConnection(ctx context.Context, a *sipAccount) {
+	t := time.NewTicker(p.every / 5)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		a.mu.Lock()
+		if a.conn != nil && p.connTo(a.transport, a.connAddr) != a.conn {
+			a.conn = nil
+			a.registerAgain("the connection to the server was closed")
+		}
+		a.mu.Unlock()
 	}
 }
 
