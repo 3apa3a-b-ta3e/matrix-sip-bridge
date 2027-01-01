@@ -7,16 +7,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"strconv"
+
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/exhttp"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -39,7 +42,6 @@ func main() {
 		Registration:     reg,
 		HomeserverDomain: cfg.Homeserver.Domain,
 		HomeserverURL:    cfg.Homeserver.URL,
-		HostConfig:       appservice.HostConfig{Hostname: "0.0.0.0", Port: listenPort(cfg.AppService.Listen)},
 	})
 	if err != nil {
 		log.Fatal().Err(err).Msg("appservice")
@@ -73,6 +75,9 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("state")
 	}
+	if rooms.Damaged != nil {
+		log.Error().Err(rooms.Damaged).Msg("the phone rooms' file is damaged: using its backup, which may lack the last change")
+	}
 	b := NewBridge(cfg, asMatrix{as: as}, lk, rooms, log)
 	blog := log.With().Str("component", "bot").Logger()
 	var logins *Logins
@@ -86,6 +91,9 @@ func main() {
 	default:
 		if logins, err = LoadLogins(cfg.LoginsPath, cfg.credentialsKey); err != nil {
 			log.Fatal().Err(err).Msg("logins")
+		}
+		if logins.Damaged != nil {
+			blog.Error().Err(logins.Damaged).Msg("the logins' file is damaged: using its backup, which may lack the last change")
 		}
 	}
 	// The bot's end-to-end encryption (botcrypto.go): its database now, its device once Synapse answers
@@ -103,6 +111,12 @@ func main() {
 	bot.callTo = b.CallTo
 	if bc != nil {
 		bot.e2ee = bc.up
+	}
+	// Before anything is registered at a PBX: without this port the bridge would hear nothing from
+	// Matrix. Events wait until their processor runs
+	failed, stopListening, err := listen(as, cfg.AppService.Listen)
+	if err != nil {
+		log.Fatal().Err(err).Str("listen", cfg.AppService.Listen).Msg("can't listen for the homeserver")
 	}
 	sipDone := make(chan struct{})
 	close(sipDone)
@@ -172,8 +186,14 @@ func main() {
 			room := evt.RoomID.String()
 			q.add(room, func() { bot.OnMessage(bg, room, evt.Sender.String(), evt.ID.String(), msg.Body) })
 			// DTMF in phone rooms: a queue of its own, so that hanging up doesn't wait for the digits
-			q.add("digits "+room, func() { b.OnMessage(bg, room, evt.Sender.String(), msg.Body) })
+			if msg.RelatesTo.GetReplaceID() == "" { // an edit repeats the message, with a * in front
+				q.add("digits "+room, func() { b.OnMessage(bg, room, evt.Sender.String(), evt.ID.String(), msg.Body) })
+			}
 		}
+	})
+	ep.On(event.StateEncryption, func(_ context.Context, evt *event.Event) {
+		room := evt.RoomID.String()
+		q.add(room, func() { b.OnEncrypted(bg, room) })
 	})
 	if bc != nil {
 		bc.listen(ep)
@@ -243,15 +263,23 @@ func main() {
 		}
 	}()
 	log.Info().Str("listen", cfg.AppService.Listen).Int("users", len(cfg.Users)).Msg("sip-bridge started")
-	go as.Start()
-	<-ctx.Done()
+	broken := false
+	select {
+	case <-ctx.Done():
+	case err := <-failed:
+		log.Error().Err(err).Msg("the listener for the homeserver failed: stopping")
+		broken = true
+	}
 	// Docker kills a container 10 s after asking it to stop; unregistering takes up to 3 s of that
 	sctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	b.Shutdown(sctx)
 	cancel()
 	stopPBX()
-	as.Stop()
+	stopListening()
 	<-sipDone // registration mode: the accounts unregistered
+	if broken {
+		os.Exit(1)
+	}
 }
 
 // plainRemote: an http URL to another host than this one.
@@ -264,14 +292,25 @@ func plainRemote(raw string) bool {
 	return ip == nil || !ip.IsLoopback()
 }
 
-func listenPort(hostport string) uint16 {
-	_, p, err := net.SplitHostPort(hostport)
+// listen opens the port that Synapse sends events to. It serves it until stop is called, or sends on
+// failed why it can't any more.
+func listen(as *appservice.AppService, addr string) (failed <-chan error, stop func(), err error) {
+	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		return 0
+		return nil, nil, err
 	}
-	n, err := strconv.ParseUint(p, 10, 16)
-	if err != nil {
-		return 0
-	}
-	return uint16(n)
+	srv := &http.Server{Handler: exhttp.ApplyMiddleware(as.Router, as.Middleware...), Protocols: &http.Protocols{}}
+	srv.Protocols.SetHTTP1(true)
+	srv.Protocols.SetUnencryptedHTTP2(true)
+	ch := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+			ch <- err
+		}
+	}()
+	return ch, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}, nil
 }

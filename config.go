@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 )
@@ -35,7 +36,7 @@ type Config struct {
 		Domain string `yaml:"domain"`
 	} `yaml:"homeserver"`
 	AppService struct {
-		Listen       string `yaml:"listen"`       // host:port Synapse sends transactions to
+		Listen       string `yaml:"listen"`       // address:port to listen on for Synapse's transactions
 		Registration string `yaml:"registration"` // the registration file Synapse also reads
 	} `yaml:"appservice"`
 	LiveKit struct {
@@ -91,6 +92,10 @@ type Config struct {
 	BotEncryption  bool   `yaml:"bot_encryption"`
 	CryptoPath     string `yaml:"crypto_path"`
 	credentialsKey string
+
+	// Digits typed in a phone room during a call are deleted from it once they are sent (they may be
+	// a PIN)
+	RedactDigits bool `yaml:"redact_digits"`
 
 	ARIOff string `yaml:"-"` // why calls in are off despite ari.url, if they are
 
@@ -178,6 +183,11 @@ func LoadConfig(path string) (*Config, error) {
 		if v == "" {
 			return nil, fmt.Errorf("%s: %s is missing", path, name)
 		}
+	}
+	if _, port, err := net.SplitHostPort(c.AppService.Listen); err != nil {
+		return nil, fmt.Errorf("%s: appservice.listen must be address:port, like 0.0.0.0:29350, not %q", path, c.AppService.Listen)
+	} else if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return nil, fmt.Errorf("%s: appservice.listen: %q isn't a port", path, port)
 	}
 	if err := c.Dialling.compile("dialling"); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)

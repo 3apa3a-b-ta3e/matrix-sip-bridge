@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -59,6 +60,11 @@ type sipPBX struct {
 	allowed  []string        // servers_allowed: checked again whenever a login's server is looked up
 	wg       sync.WaitGroup  // the accounts' loops
 
+	// A registration that fails is retried after retryFirst, then after twice as long each time, up
+	// to retryMost. The user hears of it once it has been failing for alarmAfter: a PBX that restarts,
+	// or a short network failure, is none of their business
+	retryFirst, retryMost, alarmAfter time.Duration
+
 	// onStatus hears when an account's registration starts or stops working (the bot tells the
 	// user); called without p.mu held
 	onStatus func(user string, ok bool, why string)
@@ -92,6 +98,7 @@ type sipAccount struct {
 
 	cancel context.CancelFunc // stops its loops: it unregisters
 	done   chan struct{}      // closed when its registration loop has ended
+	again  chan string        // register now, and why (registerAgain)
 	first  chan error         // its first registration's result (a login waits for it)
 
 	mu       sync.Mutex
@@ -104,6 +111,10 @@ type sipAccount struct {
 	lastErr  string
 	until    time.Time
 	resolved time.Time
+	expires  int // the lifetime to ask for, if the server wanted a longer one than sip.expires
+	// The TCP or TLS connection that the last REGISTER went over, and its remote address
+	conn     sip.Connection
+	connAddr string
 }
 
 func (a *sipAccount) name() string { return a.username + "@" + a.host }
@@ -160,7 +171,8 @@ func newSIPPBX(cfg *Config, log zerolog.Logger) (*sipPBX, error) {
 		return nil, err
 	}
 	p := &sipPBX{cfg: cfg, log: log, ua: ua, srv: srv, cli: cli, advHost: advHost, advPort: advPort,
-		every: keepaliveEvery, onStatus: func(string, bool, string) {}, allowed: cfg.ServersAllowed,
+		every: keepaliveEvery, retryFirst: 5 * time.Second, retryMost: 5 * time.Minute, alarmAfter: time.Minute,
+		onStatus: func(string, bool, string) {}, allowed: cfg.ServersAllowed,
 		legs: map[string]*sipLeg{}, outs: map[string]*outCall{}, calling: map[*outCall]bool{},
 		expected: map[string]DialRequest{}, acks: map[string]chan *sip.Request{},
 		accounts: map[string]*sipAccount{}, trials: map[string]*sipAccount{},
@@ -263,7 +275,7 @@ func (p *sipPBX) Run(ctx context.Context) {
 // startLocked runs an account's registration and keepalive (p.mu held, Run's context set).
 func (p *sipPBX) startLocked(a *sipAccount) {
 	actx, cancel := context.WithCancel(p.runCtx)
-	a.cancel, a.done = cancel, make(chan struct{})
+	a.cancel, a.done, a.again = cancel, make(chan struct{}), make(chan string, 1)
 	p.wg.Add(2)
 	go func() { defer p.wg.Done(); defer close(a.done); p.registerLoop(actx, a) }()
 	go func() { defer p.wg.Done(); p.keepalive(actx, a) }()
@@ -336,8 +348,9 @@ func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
 	callID := sip.CallIDHeader(uuid.NewString())
 	tag := sip.GenerateTagN(16)
 	cseq := uint32(1)
-	backoff := 5 * time.Second
-	wasOK := false
+	backoff := p.retryFirst
+	wasOK, told := false, false
+	var failing time.Time // since when; zero: it isn't
 	for {
 		got, err := p.register(ctx, a, callID, tag, &cseq, p.cfg.SIP.Expires)
 		a.mu.Lock()
@@ -350,11 +363,17 @@ func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
 		first := a.first
 		a.first = nil
 		a.mu.Unlock()
+		// A login's first answer goes to the login itself (the bot reports it), not to onStatus
 		if first != nil {
 			first <- err
 		}
-		// A login's first answer goes to the login itself (the bot reports it), not to onStatus
-		if first == nil && ctx.Err() == nil && (err == nil) != wasOK {
+		if err == nil {
+			failing = time.Time{}
+		} else if failing.IsZero() {
+			failing = time.Now()
+		}
+		if alarm := err != nil && time.Since(failing) >= p.alarmAfter; ctx.Err() == nil && (alarm && !told || err == nil && told) {
+			told = alarm
 			why := ""
 			if err != nil {
 				why = err.Error()
@@ -374,18 +393,28 @@ func (p *sipPBX) registerLoop(ctx context.Context, a *sipAccount) {
 		case err != nil:
 			log.Warn().Err(err).Dur("retry_in", backoff).Msg("registration failed")
 			wasOK = false
-			backoff = min(backoff*2, 5*time.Minute)
+			backoff = min(backoff*2, p.retryMost)
 		default:
 			if !wasOK {
 				log.Info().Dur("expires", got).Msg("registered")
 			}
-			wasOK, backoff = true, 5*time.Second
+			wasOK, backoff = true, p.retryFirst
 			wait = got * 4 / 5
 		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(wait):
+		case why := <-a.again:
+			log.Info().Str("why", why).Msg("registering again at once")
 		}
+	}
+}
+
+// registerAgain has the account register now instead of when it's due.
+func (a *sipAccount) registerAgain(why string) {
+	select {
+	case a.again <- why:
+	default: // about to anyway
 	}
 }
 
@@ -402,38 +431,110 @@ func (p *sipPBX) clientFor(a *sipAccount) *sipgo.Client {
 // keepaliveEvery is shorter than common NAT and conntrack timeouts for UDP (30 s and more).
 var keepaliveEvery = 25 * time.Second
 
-// keepalive sends OPTIONS to the account's server while it's registered, from the same socket
-// as the REGISTER: the answer doesn't matter, the traffic keeps the NAT mapping (and the TCP
-// connection) that calls in come back through.
+// keepalive sends OPTIONS to the account's server, from the same socket as the REGISTER: the traffic
+// keeps the NAT mapping (and the TCP connection) that calls in come back through, also while the
+// registration is failing. When the way to the server turns out to be gone (the connection was
+// closed, or a server that answered before doesn't any more), or to be there again, the account
+// registers at once: until then, calls in would be lost.
 func (p *sipPBX) keepalive(ctx context.Context, a *sipAccount) {
-	t := time.NewTicker(p.every)
+	t, tconn := time.NewTicker(p.every), time.NewTicker(p.every/5)
 	defer t.Stop()
+	defer tconn.Stop()
+	answered, lost := false, false // the last OPTIONS; no answer any more
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-tconn.C:
+			a.mu.Lock()
+			conn, addr := a.conn, a.connAddr
+			if conn != nil && p.connTo(a.transport, addr) != conn {
+				a.conn = nil
+				a.registerAgain("the connection to the server was closed")
+			}
+			a.mu.Unlock()
+			continue
 		case <-t.C:
 		}
 		a.mu.Lock()
-		ok := a.ok
+		resolved := !a.resolved.IsZero() // before that, its server hasn't been checked (serverAllowed)
 		a.mu.Unlock()
-		if !ok {
+		if !resolved {
 			continue
 		}
 		req := sip.NewRequest(sip.OPTIONS, sip.Uri{Scheme: "sip", Host: a.host, Port: a.port})
+		// From the account: Asterisk logs requests from names it doesn't know as attempts to break in
+		// (and fail2ban counts them)
+		from := &sip.FromHeader{Address: sip.Uri{Scheme: "sip", User: a.username, Host: a.host}, Params: sip.NewParams()}
+		from.Params.Add("tag", sip.GenerateTagN(16))
+		req.AppendHeader(from)
 		req.SetTransport(strings.ToUpper(a.transport))
 		req.SetDestination(a.destination())
 		kctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if _, err := p.clientFor(a).Do(kctx, req); err != nil && ctx.Err() == nil {
-			p.log.Debug().Err(err).Str("account", a.name()).Msg("keepalive unanswered")
-		}
+		res, err := p.clientFor(a).Do(kctx, req)
 		cancel()
+		if err == nil && res == nil {
+			err = errNoResponse
+		}
+		switch {
+		case ctx.Err() != nil:
+			return
+		case err != nil:
+			p.log.Debug().Err(err).Str("account", a.name()).Msg("keepalive unanswered")
+			if answered {
+				answered, lost = false, true
+				a.registerAgain("the server doesn't answer any more")
+			}
+		default:
+			if answered = true; lost {
+				lost = false
+				a.registerAgain("the server answers again")
+			}
+		}
 	}
 }
 
-// register sends one REGISTER (expires 0: unregister), answering a digest challenge, and returns
-// the lifetime the server granted.
+// connTo is the open connection to an address, nil if there is none.
+func (p *sipPBX) connTo(transport, addr string) sip.Connection {
+	c, err := p.ua.TransportLayer().GetConnection(transport, addr)
+	if err != nil {
+		return nil
+	}
+	_, _ = c.TryClose() // getting it counted one more user of it
+	return c
+}
+
+// maxMinExpires: a server wanting a registration to last longer than this is refused.
+const maxMinExpires = 24 * 3600
+
+// register registers an account (expires 0: unregisters it) and returns the lifetime the server
+// granted.
 func (p *sipPBX) register(ctx context.Context, a *sipAccount, callID sip.CallIDHeader, tag string, cseq *uint32, expires int) (time.Duration, error) {
+	a.mu.Lock()
+	if expires > 0 {
+		expires = max(expires, a.expires)
+	}
+	a.mu.Unlock()
+	got, err := p.sendRegister(ctx, a, callID, tag, cseq, expires)
+	var brief tooBrief
+	if expires > 0 && errors.As(err, &brief) && int(brief) > expires && int(brief) <= maxMinExpires {
+		a.mu.Lock()
+		a.expires = int(brief)
+		a.mu.Unlock()
+		got, err = p.sendRegister(ctx, a, callID, tag, cseq, int(brief))
+	}
+	return got, err
+}
+
+// tooBrief is a 423 answer: the seconds a registration has to last at least.
+type tooBrief int
+
+func (t tooBrief) Error() string {
+	return fmt.Sprintf("423 the server wants registrations of at least %d s", int(t))
+}
+
+// sendRegister sends one REGISTER, answering a digest challenge.
+func (p *sipPBX) sendRegister(ctx context.Context, a *sipAccount, callID sip.CallIDHeader, tag string, cseq *uint32, expires int) (time.Duration, error) {
 	if err := p.refreshServerIPs(ctx, a); err != nil {
 		return 0, err
 	}
@@ -495,8 +596,17 @@ func (p *sipPBX) register(ctx context.Context, a *sipAccount, callID sip.CallIDH
 	switch {
 	case res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 407:
 		return 0, fmt.Errorf("wrong username or password (%d %s)", res.StatusCode, res.Reason)
+	case res.StatusCode == 423 && res.GetHeader("Min-Expires") != nil:
+		n, _ := strconv.Atoi(strings.TrimSpace(res.GetHeader("Min-Expires").Value()))
+		return 0, tooBrief(n)
 	case res.StatusCode != 200:
 		return 0, fmt.Errorf("%d %s", res.StatusCode, res.Reason)
+	}
+	if a.transport != "udp" {
+		conn := p.connTo(a.transport, res.Source())
+		a.mu.Lock()
+		a.conn, a.connAddr = conn, res.Source()
+		a.mu.Unlock()
 	}
 	return grantedExpiry(res, a.contact, expires), nil
 }
@@ -525,14 +635,14 @@ func grantedExpiry(res *sip.Response, user string, asked int) time.Duration {
 			}
 		}
 	}
-	return time.Duration(max(secs, 30)) * time.Second
+	return time.Duration(max(secs, 10)) * time.Second // not less: it's refreshed before it's over
 }
 
 // refreshServerIPs keeps the account's server addresses (calls in are only taken from them),
 // looked up again every 10 minutes.
 func (p *sipPBX) refreshServerIPs(ctx context.Context, a *sipAccount) error {
 	a.mu.Lock()
-	fresh := time.Since(a.resolved) < 10*time.Minute
+	fresh, known := time.Since(a.resolved) < 10*time.Minute, len(a.ips) > 0
 	a.mu.Unlock()
 	if fresh {
 		return nil
@@ -545,6 +655,10 @@ func (p *sipPBX) refreshServerIPs(ctx context.Context, a *sipAccount) error {
 		defer cancel()
 		var err error
 		if ips, err = p.resolve(rctx, a.host); err != nil || len(ips) == 0 {
+			if known { // the addresses until now will do until the name server answers again
+				p.log.Warn().Err(err).Str("host", a.host).Msg("looking up the server failed: using the addresses it had")
+				return nil
+			}
 			return fmt.Errorf("host %s not found: %v", a.host, err)
 		}
 	}

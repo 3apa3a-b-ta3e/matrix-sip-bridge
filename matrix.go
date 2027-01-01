@@ -112,9 +112,9 @@ func (m asMatrix) CreateDM(ctx context.Context, creator, user, topic string, clo
 	return resp.RoomID.String(), nil
 }
 
-// Redact removes an event's content (the bot's login: the password message).
+// Redact removes an event's content: a password typed to the bot, or digits that may be a PIN.
 func (m asMatrix) Redact(ctx context.Context, by, room, eventID string) error {
-	_, err := m.intent(by).RedactEvent(ctx, id.RoomID(room), id.EventID(eventID), mautrix.ReqRedact{Reason: "password"})
+	_, err := m.intent(by).RedactEvent(ctx, id.RoomID(room), id.EventID(eventID), mautrix.ReqRedact{Reason: "may be a password or a PIN"})
 	return err
 }
 

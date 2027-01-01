@@ -20,6 +20,7 @@ type fakeMatrix struct {
 	encrypted map[string]bool
 	members   map[string]string // room -> the user's membership (default join)
 	inCall    map[string]bool   // room -> the ghost's call membership is active
+	redactErr error
 }
 
 func (f *fakeMatrix) add(s string) { f.mu.Lock(); f.log = append(f.log, s); f.mu.Unlock() }
@@ -36,7 +37,13 @@ func (f *fakeMatrix) has(prefix string) bool {
 func (f *fakeMatrix) Join(_ context.Context, g, r string) error  { f.add("join " + r); return nil }
 func (f *fakeMatrix) Leave(_ context.Context, g, r string) error { f.add("leave " + r); return nil }
 func (f *fakeMatrix) Encrypted(_ context.Context, g, r string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.encrypted[r], nil
+}
+func (f *fakeMatrix) Redact(_ context.Context, g, r, eventID string) error {
+	f.add("redact " + r + " " + eventID)
+	return f.redactErr
 }
 func (f *fakeMatrix) Membership(_ context.Context, g, r, u string) (string, error) {
 	f.mu.Lock()

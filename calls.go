@@ -33,6 +33,7 @@ type Matrix interface {
 	Notify(ctx context.Context, ghost, room, user, membershipEvent string, lifetime time.Duration) (string, error)
 	EnsureGhost(ctx context.Context, ghost, name string) error
 	Notice(ctx context.Context, ghost, room, text string) error
+	Redact(ctx context.Context, ghost, room, eventID string) error
 }
 
 // DialRequest is one outbound call from LiveKit to FreePBX.
@@ -81,6 +82,9 @@ type call struct {
 	state                   callState
 	started                 time.Time
 	cancel                  context.CancelFunc
+	// devices are the user's devices that joined this call (state keys): it ends when the last one
+	// leaves. One that was in an earlier call and hasn't left that doesn't count.
+	devices map[string]bool
 
 	// calls in only
 	inbound                   bool
@@ -128,6 +132,7 @@ type Bridge struct {
 	members    map[string]*ghostMember    // by Matrix room
 	joined     map[string]map[string]bool // users' devices in the call (state keys), by Matrix room
 	recent     map[string][]time.Time     // when each user's calls out of the last hour started
+	ended      map[string]time.Time       // when the last call ended, by Matrix room
 	closing    bool                       // shutting down: no new calls
 }
 
@@ -136,7 +141,28 @@ func NewBridge(cfg *Config, mx Matrix, lk LiveKit, rooms *Rooms, log zerolog.Log
 		pollEvery: 3 * time.Second, aloneFor: time.Minute, phoneGrace: 15 * time.Second,
 		calls: map[string]*call{}, channels: map[string]*call{},
 		pickups: map[string]*call{}, nextPickup: int(time.Now().UnixNano() % 1000000),
-		members: map[string]*ghostMember{}, joined: map[string]map[string]bool{}, recent: map[string][]time.Time{}}
+		members: map[string]*ghostMember{}, joined: map[string]map[string]bool{}, recent: map[string][]time.Time{},
+		ended: map[string]time.Time{}}
+}
+
+// saveRoom and forgetRoom keep the phone rooms. If the file can't be written, the bridge goes on with
+// what it has in memory; the log says that it will be lost at the next restart.
+func (b *Bridge) saveRoom(room string, pr PhoneRoom) {
+	if err := b.rooms.Set(room, pr); err != nil {
+		b.log.Err(err).Str("room", room).Msg("saving the phone rooms failed: this one is forgotten at the next restart")
+	}
+}
+
+func (b *Bridge) forgetRoom(room string) {
+	if err := b.rooms.Delete(room); err != nil {
+		b.log.Err(err).Str("room", room).Msg("saving the phone rooms failed: one that is no longer used comes back at the next restart")
+	}
+}
+
+// dropLocked: c is no longer its room's call (b.mu held).
+func (b *Bridge) dropLocked(c *call) {
+	delete(b.calls, c.room)
+	b.ended[c.room] = b.now()
 }
 
 func localpart(userID string) string {
@@ -171,13 +197,13 @@ func (b *Bridge) OnInvite(ctx context.Context, room, ghost, inviter string) {
 			_ = b.mx.Notice(ctx, ghost, room, "Phone calls can't be end-to-end encrypted, and making an unencrypted room for them failed. Ask the administrator.")
 			return
 		}
-		_ = b.rooms.Set(newRoom, PhoneRoom{Ghost: ghost, User: inviter})
+		b.saveRoom(newRoom, PhoneRoom{Ghost: ghost, User: inviter})
 		_ = b.mx.Notice(ctx, ghost, room, fmt.Sprintf("Phone calls can't be end-to-end encrypted, so calls to %s happen in a separate, unencrypted room: I've invited you to it.", dial))
 		_ = b.mx.Leave(ctx, ghost, room)
 		log.Info().Str("phone_room", newRoom).Msg("encrypted room: made an unencrypted phone room")
 		return
 	}
-	_ = b.rooms.Set(room, PhoneRoom{Ghost: ghost, User: inviter})
+	b.saveRoom(room, PhoneRoom{Ghost: ghost, User: inviter})
 	_ = b.mx.Notice(ctx, ghost, room, phoneRoomHelp(dial))
 	log.Info().Msg("phone room ready")
 }
@@ -187,21 +213,30 @@ func (b *Bridge) phoneRoom(ctx context.Context, ghost, user, name string) (room 
 	if err := b.mx.EnsureGhost(ctx, ghost, name); err != nil {
 		return "", false, fmt.Errorf("registering the ghost: %w", err)
 	}
-	if room, ok := b.rooms.Find(ghost, user); ok {
-		// A phone room the user has left (before OnUserLeft existed, or an event it missed): ringing
-		// there reaches nobody, so it's forgotten and a new one made. An error keeps the room.
+	for {
+		room, ok := b.rooms.Find(ghost, user)
+		if !ok {
+			break
+		}
+		// A phone room the user has left, or that is encrypted now (an event the bridge missed):
+		// ringing there reaches nobody, or gives a call without sound, so it's forgotten and a new
+		// one made. An error keeps the room.
 		m, err := b.mx.Membership(ctx, ghost, room, user)
-		if err != nil || m == "join" || m == "invite" {
+		if err == nil && m != "join" && m != "invite" {
+			b.log.Info().Str("room", room).Str("membership", m).Msg("the user isn't in the phone room any more: a new one")
+		} else if enc, err := b.mx.Encrypted(ctx, ghost, room); err == nil && enc {
+			b.log.Info().Str("room", room).Msg("the phone room is encrypted now: a new one")
+			_ = b.mx.Notice(ctx, ghost, room, "This room is end-to-end encrypted now, and phone calls can't be. They go on in a separate, unencrypted room: I've invited you to it.")
+		} else {
 			return room, false, nil
 		}
-		b.log.Info().Str("room", room).Str("membership", m).Msg("the user isn't in the phone room any more: a new one")
-		_ = b.rooms.Delete(room)
+		b.forgetRoom(room)
 		_ = b.mx.Leave(ctx, ghost, room)
 	}
 	if room, err = b.mx.CreatePhoneRoom(ctx, ghost, user); err != nil {
 		return "", false, fmt.Errorf("creating a phone room: %w", err)
 	}
-	_ = b.rooms.Set(room, PhoneRoom{Ghost: ghost, User: user})
+	b.saveRoom(room, PhoneRoom{Ghost: ghost, User: user})
 	return room, true, nil
 }
 
@@ -226,7 +261,7 @@ func (b *Bridge) CallTo(ctx context.Context, user, number string) string {
 		b.log.Err(err).Str("ghost", ghost).Str("user", user).Msg("call-to: no phone room")
 		return "❌ Making a room for " + dial + " failed. Try again, or ask the administrator."
 	}
-	link := "https://matrix.to/#/" + room + "?via=" + b.cfg.Homeserver.Domain
+	link := b.link(room)
 	if created {
 		_ = b.mx.Notice(ctx, ghost, room, phoneRoomHelp(dial))
 		b.log.Info().Str("room", room).Str("ghost", ghost).Str("user", user).Msg("call-to: phone room made")
@@ -260,6 +295,13 @@ func (b *Bridge) OnUserLeft(ctx context.Context, room, user string) {
 	if !ok || pr.User != user {
 		return
 	}
+	b.closeRoom(room, "you left the room")
+	_ = b.mx.Leave(ctx, pr.Ghost, room)
+	b.log.Info().Str("room", room).Str("user", user).Str("ghost", pr.Ghost).Msg("the user left the phone room: forgotten")
+}
+
+// closeRoom ends a phone room's call, if there is one, and forgets the room.
+func (b *Bridge) closeRoom(room, why string) {
 	b.mu.Lock()
 	delete(b.joined, room)
 	c := b.calls[room]
@@ -267,13 +309,46 @@ func (b *Bridge) OnUserLeft(ctx context.Context, room, user string) {
 	b.mu.Unlock()
 	switch {
 	case isRinging:
-		b.missed(c, "you left the room")
+		b.missed(c, why)
 	case c != nil:
-		b.end(c, "you left the room")
+		b.end(c, why)
 	}
-	_ = b.rooms.Delete(room)
+	b.mu.Lock()
+	delete(b.ended, room)
+	b.mu.Unlock()
+	b.forgetRoom(room)
+}
+
+// OnEncrypted: end-to-end encryption was turned on in a room, which can't be undone. In a phone room,
+// Element would encrypt the next call's audio, which the phone can't play: calls go on in a new room.
+func (b *Bridge) OnEncrypted(ctx context.Context, room string) {
+	if pr, ok := b.rooms.Get(room); ok {
+		b.moveRoom(ctx, room, pr)
+	}
+}
+
+func (b *Bridge) moveRoom(ctx context.Context, room string, pr PhoneRoom) {
+	log := b.log.With().Str("room", room).Str("ghost", pr.Ghost).Str("user", pr.User).Logger()
+	b.closeRoom(room, "end-to-end encryption was turned on in this room")
+	lp := localpart(pr.Ghost)
+	dial, _ := DialString(lp)
+	newRoom, created, err := b.phoneRoom(ctx, pr.Ghost, pr.User, displayName(lp, dial))
+	if err != nil {
+		log.Err(err).Msg("the phone room is encrypted now, and making a new one failed")
+		b.saveRoom(room, pr) // tried again when there is a call
+		_ = b.mx.Notice(ctx, pr.Ghost, room, "This room is end-to-end encrypted now, and phone calls can't be. Making a separate room for them failed: try again later, or ask the administrator.")
+		return
+	}
+	if created && dial != "" {
+		_ = b.mx.Notice(ctx, pr.Ghost, newRoom, phoneRoomHelp(dial))
+	}
+	_ = b.mx.Notice(ctx, pr.Ghost, room, "This room is end-to-end encrypted now, and phone calls can't be. They go on in a separate, unencrypted room:\n"+b.link(newRoom))
 	_ = b.mx.Leave(ctx, pr.Ghost, room)
-	b.log.Info().Str("room", room).Str("user", user).Str("ghost", pr.Ghost).Msg("the user left the phone room: forgotten")
+	log.Info().Str("phone_room", newRoom).Msg("the phone room is encrypted now: calls go on in another one")
+}
+
+func (b *Bridge) link(room string) string {
+	return "https://matrix.to/#/" + room + "?via=" + b.cfg.Homeserver.Domain
 }
 
 // staleJoin: a join older than this isn't a wish to call now (events the homeserver kept while the
@@ -281,7 +356,8 @@ func (b *Bridge) OnUserLeft(ctx context.Context, room, user string) {
 const staleJoin = time.Minute
 
 // OnCallMember: a call membership changed in a room. The owner joining the call dials the number,
-// or answers a call in that is ringing; the owner leaving hangs up.
+// or answers a call in that is ringing; the owner leaving hangs up, once none of their devices that
+// joined this call is left in it.
 //
 // Only joining dials: clients send an active membership again while they stay in the call (to
 // extend its expiry, or because their camera went on), and after the phone hung up the user is
@@ -306,9 +382,17 @@ func (b *Bridge) OnCallMember(ctx context.Context, room, sender string, m CallMe
 		b.joined[room][m.StateKey] = true
 	}
 	c := b.calls[room]
-	state, inbound := dialing, false
+	state, inbound, leaves := dialing, false, false
 	if c != nil {
 		state, inbound = c.state, c.inbound
+		switch {
+		case !active:
+			wasIn := c.devices[m.StateKey]
+			delete(c.devices, m.StateKey)
+			leaves = wasIn && len(c.devices) == 0
+		case !m.refresh():
+			c.addDeviceLocked(m.StateKey)
+		}
 	}
 	b.mu.Unlock()
 	log := b.log.With().Str("room", room).Str("user", sender).Logger()
@@ -320,15 +404,25 @@ func (b *Bridge) OnCallMember(ctx context.Context, room, sender string, m CallMe
 		dial, _ := DialString(localpart(pr.Ghost))
 		_ = b.mx.Notice(ctx, pr.Ghost, room, fmt.Sprintf("Not calling %s again: you're still in the earlier call here. To call, leave it and start a new one.", dial))
 	case active && c == nil:
-		b.start(room, pr)
+		b.start(room, pr, m.StateKey)
 	case active && inbound && state == ringing:
 		b.answer(c)
-	case !active && c != nil && !(inbound && state == ringing):
+	case leaves && !(inbound && state == ringing):
 		b.end(c, "you hung up")
+	case !active && c != nil:
+		log.Info().Msg("one of the user's devices left the call; another one is still in it, or hasn't joined yet")
 	}
 }
 
-func (b *Bridge) start(room string, pr PhoneRoom) {
+// addDeviceLocked: one of the user's devices joined the call (b.mu held).
+func (c *call) addDeviceLocked(device string) {
+	if c.devices == nil {
+		c.devices = map[string]bool{}
+	}
+	c.devices[device] = true
+}
+
+func (b *Bridge) start(room string, pr PhoneRoom, device string) {
 	ctx := context.Background()
 	dial, ok := DialString(localpart(pr.Ghost))
 	if !ok { // the anonymous caller's room: there is no number to call
@@ -346,9 +440,16 @@ func (b *Bridge) start(room string, pr PhoneRoom) {
 		_ = b.mx.Notice(ctx, pr.Ghost, room, why)
 		return
 	}
+	if enc, err := b.mx.Encrypted(ctx, pr.Ghost, room); err != nil {
+		log.Warn().Err(err).Msg("can't tell whether the room is encrypted: dialling all the same")
+	} else if enc {
+		b.moveRoom(ctx, room, pr)
+		return
+	}
 	ring := time.Duration(b.cfg.LiveKit.RingSeconds) * time.Second
 	dctx, cancel := context.WithTimeout(context.Background(), ring+15*time.Second)
-	c := &call{id: newCallID(), room: room, ghost: pr.Ghost, user: pr.User, dial: dial, state: dialing, cancel: cancel}
+	c := &call{id: newCallID(), room: room, ghost: pr.Ghost, user: pr.User, dial: dial, state: dialing, cancel: cancel,
+		devices: map[string]bool{device: true}}
 	b.mu.Lock()
 	if b.calls[room] != nil {
 		b.mu.Unlock()
@@ -408,7 +509,7 @@ func (b *Bridge) dial(ctx context.Context, c *call, u UserConfig, ring time.Dura
 		return
 	}
 	if err != nil {
-		delete(b.calls, c.room)
+		b.dropLocked(c)
 		b.mu.Unlock()
 		c.cancel()
 		b.log.Info().Err(err).Str("room", c.room).Msg("call not answered")
@@ -541,7 +642,7 @@ func (b *Bridge) end(c *call, why string) {
 		b.mu.Unlock()
 		return
 	}
-	delete(b.calls, c.room)
+	b.dropLocked(c)
 	b.forgetChannelsLocked(c)
 	state, started := c.state, c.started
 	b.mu.Unlock()

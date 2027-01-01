@@ -59,6 +59,23 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
 
   **When upgrading:** the limits have defaults (2 calls at a time and 60 calls out an hour per user,
   4 hours a call), and a `trunk_from` entry that isn't an address or a network now stops the bridge.
+- **0.12.0** (not field-tested yet; tried on the same bench):
+  - a call goes on while another device of the user that joined it is still in it; a device left over
+    from an earlier call no longer ends it;
+  - digits: those of an edited message aren't sent again, the ghost doesn't repeat them,
+    `redact_digits` deletes them, and with two calls at a time they go to the right one; digits with
+    no call are left alone;
+  - encryption turned on in a phone room moves its calls to a new room;
+  - registrations: again at once when the connection to the PBX was closed, or when it stops or starts
+    answering; the addresses last known when the name server fails; 423; short lifetimes; the user
+    hears of a failure after a minute, also of one from the start; the keepalive goes on meanwhile, and
+    comes from the account, so that Asterisk doesn't log it as a stranger's (fail2ban);
+  - `rooms.json` and `logins.json` are synced to the disk and keep a backup, which is used if the file
+    is damaged; files that can't be saved are logged; all are readable by the bridge's user only.
+
+  **When upgrading:** the address in `appservice.listen` is used now (before, only its port was): if
+  it is `127.0.0.1`, or a name, the homeserver has to reach the bridge there. A wrong value or a port
+  that is taken stops the bridge.
 
 ## Code map
 
@@ -81,7 +98,7 @@ next. The design is in [DESIGN.md](DESIGN.md) (ARI mode, the ringing, what was t
 | `sipcred.go`, `siplogin.go`, `siptls.go` | digest (password or HA1), logins at runtime, TLS config |
 | `bot.go`, `logins.go`, `allow.go` | the bot's dialogue, the encrypted login store, allowlists |
 | `botcrypto.go` | the bot's end-to-end encryption |
-| `state.go`, `number.go` | phone rooms (rooms.json), number ↔ ghost |
+| `state.go`, `statefile.go`, `number.go` | phone rooms (rooms.json), how state files are written, number ↔ ghost |
 
 Tests run everything against fakes: fake Matrix and LiveKit for the call logic, and real SIP on
 loopback (a fake PBX with digest auth, a fake livekit-sip; UDP, TCP, TLS with a test CA) for

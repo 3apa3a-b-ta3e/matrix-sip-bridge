@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -31,10 +32,10 @@ type fakeDTMF struct {
 	err  error
 }
 
-func (f *fakeDTMF) SendDTMF(_ context.Context, user, channel, digits string) error {
+func (f *fakeDTMF) SendDTMF(_ context.Context, channel, callID, digits string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sent = append(f.sent, user+" "+channel+" "+digits)
+	f.sent = append(f.sent, channel+" "+callID+" "+digits)
 	return f.err
 }
 
@@ -45,29 +46,61 @@ func TestBridgeDTMF(t *testing.T) {
 	ctx := context.Background()
 	_ = b.rooms.Set("!r:k", PhoneRoom{Ghost: "@sip_4343:k", User: "@u:k"})
 
-	// No call up: not sent, and said so
-	b.OnMessage(ctx, "!r:k", "@u:k", "123")
-	if len(d.sent) != 0 || !mx.has("notice !r:k Not sent (no call is up in this room): 123") {
+	// No call: an ordinary message
+	b.OnMessage(ctx, "!r:k", "@u:k", "$1", "123")
+	if len(d.sent) != 0 || mx.has("notice") {
+		t.Fatalf("sent %v, matrix %v", d.sent, mx.log)
+	}
+	// Right after one: not sent, and said so
+	now := time.Now()
+	b.now = func() time.Time { return now }
+	old := &call{room: "!r:k", cancel: func() {}}
+	b.mu.Lock()
+	b.calls["!r:k"] = old
+	b.dropLocked(old)
+	b.mu.Unlock()
+	b.OnMessage(ctx, "!r:k", "@u:k", "$1", "123")
+	if len(d.sent) != 0 || !mx.has("notice !r:k Not sent: the call is over.") {
+		t.Fatalf("sent %v, matrix %v", d.sent, mx.log)
+	}
+	mx.log = nil
+	now = now.Add(lateDigits)
+	b.OnMessage(ctx, "!r:k", "@u:k", "$1", "123")
+	if mx.has("notice") {
+		t.Fatalf("a minute later: %v", mx.log)
+	}
+	// Still ringing
+	b.mu.Lock()
+	b.calls["!r:k"] = &call{room: "!r:k", user: "@u:k", state: dialing}
+	b.mu.Unlock()
+	b.OnMessage(ctx, "!r:k", "@u:k", "$1", "123")
+	if len(d.sent) != 0 || !mx.has("notice !r:k Not sent: the call isn't answered yet.") {
 		t.Fatalf("sent %v, matrix %v", d.sent, mx.log)
 	}
 	// A call in, connected: by its channel
 	b.mu.Lock()
 	b.calls["!r:k"] = &call{room: "!r:k", user: "@u:k", state: connected, inbound: true, channel: "ch1"}
 	b.mu.Unlock()
-	b.OnMessage(ctx, "!r:k", "@u:k", "1 2 #")
-	b.OnMessage(ctx, "!r:k", "@u:k", "hello")      // a message, not digits
-	b.OnMessage(ctx, "!r:k", "@sip_4343:k", "999") // the ghost
-	b.OnMessage(ctx, "!other:k", "@u:k", "999")    // not a phone room
-	if strings.Join(d.sent, ";") != "@u:k ch1 12#" || !mx.has("notice !r:k Sent: 12#") {
+	b.OnMessage(ctx, "!r:k", "@u:k", "$1", "1 2, #")
+	b.OnMessage(ctx, "!r:k", "@u:k", "$1", "hello")      // a message, not digits
+	b.OnMessage(ctx, "!r:k", "@sip_4343:k", "$1", "999") // the ghost
+	b.OnMessage(ctx, "!other:k", "@u:k", "$1", "999")    // not a phone room
+	if strings.Join(d.sent, ";") != "ch1  12,#" || !mx.has("notice !r:k Sent 3 tones.") || mx.has("redact") {
 		t.Fatalf("sent %v, matrix %v", d.sent, mx.log)
 	}
-	// A call out: by the user, no channel
+	// A call out: by its ID. The digits are deleted if the config says so
+	b.cfg.RedactDigits = true
 	b.mu.Lock()
-	b.calls["!r:k"] = &call{room: "!r:k", user: "@u:k", state: connected}
+	b.calls["!r:k"] = &call{id: "c1", room: "!r:k", user: "@u:k", state: connected}
 	b.mu.Unlock()
-	b.OnMessage(ctx, "!r:k", "@u:k", "*9")
-	if d.sent[len(d.sent)-1] != "@u:k  *9" {
-		t.Fatalf("sent %v", d.sent)
+	b.OnMessage(ctx, "!r:k", "@u:k", "$2", "9")
+	if d.sent[len(d.sent)-1] != " c1 9" || !mx.has("redact !r:k $2") || !mx.has("notice !r:k Sent 1 tone.") {
+		t.Fatalf("sent %v, matrix %v", d.sent, mx.log)
+	}
+	mx.redactErr = errors.New("no power")
+	b.OnMessage(ctx, "!r:k", "@u:k", "$3", "98")
+	if !mx.has("notice !r:k Sent 2 tones. I couldn't delete your message") {
+		t.Fatalf("matrix %v", mx.log)
 	}
 }
 
@@ -87,7 +120,7 @@ func TestSIPDTMFCallOut(t *testing.T) {
 	p, _ := newTestSIPPBX(t, ctx, pbx.port, "s3cret")
 	waitRegistered(t, p)
 
-	if err := p.SendDTMF(ctx, "@u:k", "", "1"); err != errNoCall {
+	if err := p.SendDTMF(ctx, "", "", "1"); err != errNoCall {
 		t.Fatalf("no call: %v", err)
 	}
 	out, err := lk.dc.Invite(ctx, bridgeURI(p, "5551234"), []byte(lkOffer), asked(p, "@u:k", "5551234"), sip.NewHeader("Content-Type", "application/sdp"))
@@ -105,7 +138,13 @@ func TestSIPDTMFCallOut(t *testing.T) {
 		oc := p.outs[out.ID]
 		return oc != nil && oc.pbx != nil
 	})
-	if err := p.SendDTMF(ctx, "@u:k", "", "1,#"); err != nil {
+	p.mu.Lock()
+	callID := p.outs[out.ID].callID
+	p.mu.Unlock()
+	if err := p.SendDTMF(ctx, "", callID+"x", "1"); err != errNoCall || callID == "" {
+		t.Fatalf("another call of the user: %q %v", callID, err)
+	}
+	if err := p.SendDTMF(ctx, "", callID, "1,#"); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"Signal=1\r\nDuration=250\r\n", "Signal=#\r\nDuration=250\r\n"} {
