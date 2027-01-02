@@ -26,8 +26,13 @@ registration mode, users can log in with their own SIP account by talking to the
 Calls happen in unencrypted rooms only. livekit-sip can't take part in Element Call's end-to-end
 encryption, so the bridge moves calls out of encrypted DMs into an unencrypted one.
 
+**To try it:** [example/](example/README.md) is a quick start with a `docker-compose.yml` for everything: a
+homeserver, Element, Element Call's servers and the bridge, which then logs in to your SIP account.
+
 The design, what was tested and how, and what's still open: [docs/DESIGN.md](docs/DESIGN.md).
 The code's layout, building, releases and what's next: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+What has changed: [CHANGELOG.md](CHANGELOG.md). Security problems: please report them privately, as
+[SECURITY.md](SECURITY.md) says.
 
 ## What it needs
 
@@ -97,7 +102,7 @@ checks the same at start, and stops at an option it doesn't know (a typo) or a v
 sense:
 
 ```bash
-docker run --rm -v "$PWD/config.yaml:/config/config.yaml:ro" ghcr.io/<owner>/matrix-sip-bridge:<version> -check-config
+docker run --rm -v "$PWD/config.yaml:/config/config.yaml:ro" ghcr.io/3apa3a-b-ta3e/matrix-sip-bridge:<version> -check-config
 ```
 
 ### What may be dialled
@@ -233,11 +238,15 @@ needs the same in its local `config.json`, or it starts legacy 1:1 calls that ne
 
 ## Image and releases
 
-`ghcr.io/<owner>/matrix-sip-bridge:<version>` (amd64 and arm64). `.github/workflows/image.yml` builds
-it on every PR and pushes from `main` once per version: to release, bump `ARG VERSION` in the
-`Dockerfile`. A merge that doesn't bump it pushes nothing, so a deployed tag never changes. The
-build runs `go vet` and the tests; `.github/workflows/ci.yml` also runs staticcheck, and the tests with
-the race detector, and `vulnerabilities.yml` looks for known vulnerabilities every week.
+`ghcr.io/3apa3a-b-ta3e/matrix-sip-bridge:<version>` (amd64 and arm64). Every version is also a
+[release](https://github.com/3apa3a-b-ta3e/matrix-sip-bridge/releases), which says what's new and what to do when
+upgrading.
+
+`.github/workflows/image.yml` builds the image on every PR, and on `main` pushes it and makes the release, once
+per version: to release, bump `ARG VERSION` in the `Dockerfile` and add the version to `CHANGELOG.md`. A merge
+that doesn't bump it pushes nothing, so a deployed tag never changes. The build runs `go vet` and the tests;
+`.github/workflows/ci.yml` also runs staticcheck, and the tests with the race detector, and
+`vulnerabilities.yml` looks for known vulnerabilities every week.
 
 Use a version tag rather than `latest` where you deploy it.
 

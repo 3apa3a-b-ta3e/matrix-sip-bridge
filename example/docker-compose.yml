@@ -1,0 +1,379 @@
+# matrix-sip-bridge with everything it needs: Synapse, Element Web, Element Call's servers (LiveKit),
+# livekit-sip and the bridge. README.md here says how to start it, and what to take if you have some of
+# it already. Needs Docker Compose 2.23.1 or later. The values in ${…} come from .env.
+#
+# Everything talks over the network "matrix". Published are only HTTPS, LiveKit's media ports, and the
+# ports for the phones' audio; no SIP port.
+name: matrix-sip
+
+services:
+  # ---- The bridge, and LiveKit's SIP gateway ----
+
+  sip-bridge:
+    image: ghcr.io/3apa3a-b-ta3e/matrix-sip-bridge:latest # a version is better, once it stays
+    restart: unless-stopped
+    depends_on:
+      synapse: { condition: service_healthy }
+      livekit: { condition: service_healthy }
+      livekit-sip: { condition: service_started }
+    environment:
+      SIPBRIDGE_LIVEKIT_SECRET: ${LIVEKIT_SECRET:?}
+      SIPBRIDGE_CREDENTIALS_KEY: ${CREDENTIALS_KEY:?} # encrypts the users' SIP logins
+      SIPBRIDGE_DOUBLE_PUPPET_TOKEN: ${DOUBLE_PUPPET_TOKEN:?} # the first call from a new number rings
+    configs:
+      - { source: sip-bridge, target: /config/config.yaml }
+      - { source: sip-bridge-registration, target: /config/registration.yaml }
+    volumes:
+      - sip-bridge:/data
+    networks:
+      matrix: { ipv4_address: 172.29.5.2 }
+
+  livekit-sip:
+    image: livekit/sip:v1.28.0
+    restart: unless-stopped
+    depends_on:
+      livekit: { condition: service_healthy }
+    environment:
+      SIP_CONFIG_BODY: |
+        api_key: matrixrtc
+        api_secret: ${LIVEKIT_SECRET:?}
+        ws_url: ws://livekit:7880
+        redis: { address: "redis:6379", db: 1 } # as for livekit
+        sip_port: 5060
+        rtp_port: 10000-10099
+        media_nat_1_to_1_ip: ${SIP_MEDIA_IP:-${PUBLIC_IP:?}}
+    ports:
+      - "10000-10099:10000-10099/udp" # the audio from and to the PBX
+    networks:
+      matrix: { ipv4_address: 172.29.5.3 } # the bridge takes calls from this address only (trunk_from)
+
+  # Tells LiveKit to send every call to the bridge. Once: docker compose run --rm create-trunk
+  create-trunk:
+    image: livekit/livekit-cli:v2.20.1
+    profiles: [setup]
+    depends_on:
+      livekit: { condition: service_healthy }
+    command: [sip, outbound, create, /trunk.json]
+    environment:
+      LIVEKIT_URL: http://livekit:7880
+      LIVEKIT_API_KEY: matrixrtc
+      LIVEKIT_API_SECRET: ${LIVEKIT_SECRET:?}
+    configs:
+      - { source: trunk, target: /trunk.json }
+    networks: [matrix]
+
+  # ---- Element Call's servers ----
+
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    restart: unless-stopped
+    command: [--config, /etc/livekit.yaml]
+    depends_on:
+      redis: { condition: service_healthy }
+    configs:
+      - { source: livekit, target: /etc/livekit.yaml }
+    ports:
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:7880/"]
+      interval: 5s
+      retries: 12
+    networks: [matrix]
+
+  lk-jwt:
+    image: ghcr.io/element-hq/lk-jwt-service:0.10.0 # 0.10 or later
+    restart: unless-stopped
+    depends_on:
+      redis: { condition: service_healthy }
+    environment:
+      LIVEKIT_URL: wss://${DOMAIN:?}/livekit/sfu
+      LIVEKIT_KEY: matrixrtc
+      LIVEKIT_SECRET: ${LIVEKIT_SECRET:?}
+      LIVEKIT_FULL_ACCESS_HOMESERVERS: ${DOMAIN:?}
+      LIVEKIT_HS_SERVER_NAME: ${DOMAIN:?}
+      LIVEKIT_AS_REGISTRATION_FILE: /registration.yaml
+      LIVEKIT_REDIS_URL: redis://redis:6379
+    configs:
+      - { source: lk-jwt-registration, target: /registration.yaml }
+    networks: [matrix]
+
+  # The bus between LiveKit and livekit-sip. It keeps the trunk, so it needs its volume
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: [redis-server, --appendonly, "yes"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      retries: 12
+    networks: [matrix]
+
+  # ---- The homeserver, Element Web, and HTTPS in front of them ----
+
+  synapse:
+    image: matrixdotorg/synapse:v1.165.0
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      synapse-keys: { condition: service_completed_successfully }
+    environment:
+      SYNAPSE_CONFIG_PATH: /config/homeserver.yaml
+    configs: &synapse-configs
+      - { source: synapse, target: /config/homeserver.yaml }
+      - { source: sip-bridge-registration, target: /config/sip-bridge-registration.yaml }
+      - { source: lk-jwt-registration, target: /config/lk-jwt-registration.yaml }
+      - { source: double-puppet-registration, target: /config/double-puppet-registration.yaml }
+    volumes:
+      - synapse:/data
+    networks: [matrix]
+
+  # Makes the server's signing key at the first start, and then finds it there
+  synapse-keys:
+    image: matrixdotorg/synapse:v1.165.0
+    command: [generate]
+    environment:
+      SYNAPSE_SERVER_NAME: ${DOMAIN:?}
+      SYNAPSE_REPORT_STATS: "no"
+      SYNAPSE_CONFIG_PATH: /config/homeserver.yaml
+    configs: *synapse-configs
+    volumes:
+      - synapse:/data
+    networks: [matrix]
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: synapse
+      POSTGRES_DB: synapse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_INITDB_ARGS: --encoding=UTF-8 --lc-collate=C --lc-ctype=C
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, synapse]
+      interval: 5s
+      retries: 12
+    networks: [matrix]
+
+  element:
+    image: vectorim/element-web:v1.12.38
+    restart: unless-stopped
+    configs:
+      - { source: element, target: /app/config.json }
+    networks: [matrix]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    configs:
+      - { source: caddy, target: /etc/caddy/Caddyfile }
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - caddy:/data
+    networks:
+      matrix:
+        aliases: ["${DOMAIN:?}"] # lk-jwt finds the homeserver by its name
+
+networks:
+  matrix:
+    ipam:
+      config:
+        - { subnet: 172.29.5.0/24, gateway: 172.29.5.1, ip_range: 172.29.5.128/25 } # fixed addresses: below .128
+
+volumes:
+  sip-bridge:
+  synapse:
+  postgres:
+  redis:
+  caddy:
+
+configs:
+  sip-bridge:
+    content: |
+      homeserver:
+        url: http://synapse:8008
+        domain: ${DOMAIN:?}
+      appservice:
+        listen: 0.0.0.0:29350
+        registration: /config/registration.yaml
+      livekit:
+        url: http://livekit:7880
+        api_key: matrixrtc
+        service_url: https://${DOMAIN:?}/livekit/jwt # exactly as Synapse says it (matrix_rtc)
+        outbound_trunk: bridge
+      pbx:
+        mode: register # the bridge is a phone for the PBX: docs/REGISTRATION.md
+      sip:
+        listen: 0.0.0.0:5070
+        advertise: 172.29.5.2:5070
+        trunk_from: [172.29.5.3] # livekit-sip
+      # Users log in with their SIP account by writing "login" to @sipbot
+      logins_allowed: ["*:${DOMAIN:?}"]
+      servers_allowed: ["${PBX:?}"]
+      bot_encryption: true
+      state_path: /data/rooms.json
+
+  # The same file for Synapse and the bridge
+  sip-bridge-registration:
+    content: |
+      id: sip-bridge
+      url: http://sip-bridge:29350
+      as_token: ${SIPBRIDGE_AS_TOKEN:?}
+      hs_token: ${SIPBRIDGE_HS_TOKEN:?}
+      sender_localpart: sipbot
+      rate_limited: false
+      namespaces:
+        users:
+        - { exclusive: true, regex: '@sip_.*:.*' }
+      receive_ephemeral: true
+      de.sorunome.msc2409.push_ephemeral: true
+      org.matrix.msc3202: true
+      io.element.msc4190: true
+
+  # Whoever has this token can act as any user of this server. The bridge only accepts its own
+  # invitations with it: README.md of the repository, "Ringing for the first call"
+  double-puppet-registration:
+    content: |
+      id: double-puppet
+      as_token: ${DOUBLE_PUPPET_TOKEN:?}
+      hs_token: ${DOUBLE_PUPPET_HS_TOKEN:?}
+      sender_localpart: _double_puppet
+      url: null
+      rate_limited: false
+      namespaces:
+        users:
+        - { exclusive: false, regex: '@.*:.*' }
+
+  trunk:
+    content: |
+      {
+        "trunk": {
+          "name": "bridge",
+          "address": "172.29.5.2:5070",
+          "transport": "SIP_TRANSPORT_TCP",
+          "numbers": ["livekit"],
+          "media_encryption": "SIP_MEDIA_ENCRYPT_ALLOW"
+        }
+      }
+
+  livekit:
+    content: |
+      port: 7880
+      rtc:
+        tcp_port: 7881
+        udp_port: 7882
+        node_ip: ${PUBLIC_IP:?}
+      room:
+        auto_create: false # lk-jwt makes the rooms
+      keys:
+        matrixrtc: ${LIVEKIT_SECRET:?}
+      redis: { address: "redis:6379", db: 1 } # lk-jwt has db 0
+      webhook:
+        api_key: matrixrtc
+        urls: [http://lk-jwt:8080/sfu_webhook]
+
+  lk-jwt-registration:
+    content: |
+      id: lk-jwt
+      as_token: ${LKJWT_AS_TOKEN:?}
+      hs_token: ${LKJWT_HS_TOKEN:?}
+      sender_localpart: _lk_jwt_service
+      url: null
+      rate_limited: false
+      namespaces:
+        users:
+        - { exclusive: false, regex: '.*' }
+      io.element.msc4502.scopes: ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
+      io.element.msc4512.proxy_prefix: rtc/livekit
+      io.element.msc4512.proxy_url: http://lk-jwt:8080
+
+  synapse:
+    content: |
+      server_name: ${DOMAIN:?}
+      public_baseurl: https://${DOMAIN:?}/
+      report_stats: false
+      listeners:
+      - port: 8008
+        type: http
+        tls: false
+        x_forwarded: true
+        bind_addresses: ['0.0.0.0']
+        resources:
+        - names: [client, federation]
+      database:
+        name: psycopg2
+        args: { host: postgres, user: synapse, dbname: synapse, password: "${POSTGRES_PASSWORD:?}" }
+      signing_key_path: /data/signing.key
+      media_store_path: /data/media
+      enable_registration: false
+      registration_shared_secret: ${REGISTRATION_SECRET:?} # for register_new_matrix_user
+      macaroon_secret_key: ${MACAROON_SECRET:?}
+      form_secret: ${FORM_SECRET:?}
+      app_service_config_files:
+      - /config/sip-bridge-registration.yaml
+      - /config/lk-jwt-registration.yaml
+      - /config/double-puppet-registration.yaml
+      serve_server_wellknown: true
+
+      # Element Call: where LiveKit is (older clients read it from .well-known)
+      matrix_rtc:
+        transports:
+        - { type: livekit, livekit_service_url: "https://${DOMAIN:?}/livekit/jwt" }
+      extra_well_known_client_content:
+        org.matrix.msc4143.rtc_foci:
+        - { type: livekit, livekit_service_url: "https://${DOMAIN:?}/livekit/jwt" }
+      max_event_delay_duration: 24h
+      rc_message: { per_second: 0.5, burst_count: 30 }
+      rc_delayed_event_mgmt: { per_second: 1, burst_count: 20 }
+      experimental_features:
+        # Element Call
+        msc3266_enabled: true
+        msc4143_enabled: true
+        msc4222_enabled: true
+        # lk-jwt-service
+        msc4502_enabled: true
+        msc4512_enabled: true
+        # The bot in encrypted chats (bot_encryption)
+        msc2409_to_device_messages_enabled: true
+        msc3202_transaction_extensions: true
+        msc4190_enabled: true
+
+  element:
+    content: |
+      {
+        "default_server_config": {
+          "m.homeserver": { "base_url": "https://${DOMAIN:?}", "server_name": "${DOMAIN:?}" }
+        },
+        "disable_custom_urls": true,
+        "disable_guests": true,
+        "features": { "feature_group_calls": true },
+        "element_call": { "use_exclusively": true }
+      }
+
+  # Caddy gets the certificates from Let's Encrypt by itself
+  caddy:
+    content: |
+      ${DOMAIN:?} {
+        handle_path /livekit/jwt* {
+          reverse_proxy lk-jwt:8080
+        }
+        handle_path /livekit/sfu* {
+          reverse_proxy livekit:7880
+        }
+        @synapse path /_matrix/* /_synapse/client/* /.well-known/matrix/*
+        handle @synapse {
+          reverse_proxy synapse:8008
+        }
+        redir / https://element.${DOMAIN:?}/
+        respond 404
+      }
+      element.${DOMAIN:?} {
+        reverse_proxy element:80
+      }
